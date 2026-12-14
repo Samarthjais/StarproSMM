@@ -1,0 +1,47 @@
+import dotenv from 'dotenv';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+
+dotenv.config();
+
+const isProd = process.env.NODE_ENV === 'production';
+
+function resolveSecret(envName: string, fallbackSeed: string): string {
+  const val = process.env[envName]?.trim();
+  if (val && val.length >= 32 && !val.startsWith('change-me')) {
+    return val;
+  }
+  if (isProd) {
+    console.warn(
+      `[StarproSMM] ${envName} is not configured in production — using a temporary runtime secret. Set ${envName} (>= 32 chars) in Vercel Environment Variables for persistent sessions and encrypted keys.`
+    );
+    return crypto.randomBytes(32).toString('hex');
+  }
+  // Ephemeral deterministic-per-process secret in non-production if .env is not configured yet
+  return crypto.createHash('sha256').update(`${fallbackSeed}:${process.cwd()}`).digest('hex');
+}
+
+const isVercel = Boolean(process.env.VERCEL);
+
+export const config = {
+  nodeEnv: process.env.NODE_ENV || 'development',
+  isProd,
+  isVercel,
+  port: Number(process.env.PORT || 3000),
+  appUrl: process.env.APP_URL || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000'),
+  corsOrigin: process.env.CORS_ORIGIN || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : 'http://localhost:3000'),
+  dbPath: isVercel
+    ? path.join(os.tmpdir(), 'starprosmm.db')
+    : path.resolve(process.cwd(), process.env.DB_PATH || './data/starprosmm.db'),
+  backupDir: isVercel
+    ? path.join(os.tmpdir(), 'backups')
+    : path.resolve(process.cwd(), process.env.BACKUP_DIR || './backups'),
+  uploadDir: isVercel
+    ? path.join(os.tmpdir(), 'uploads')
+    : path.resolve(process.cwd(), './uploads'),
+  sessionSecret: resolveSecret('SESSION_SECRET', 'starprosmm-dev-session-secret'),
+  encryptionKey: resolveSecret('ENCRYPTION_KEY', 'starprosmm-dev-encryption-key'),
+  cookieSecure: process.env.COOKIE_SECURE === 'true',
+  sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168)),
+};

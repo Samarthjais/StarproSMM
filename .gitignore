@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+backups/
+uploads/
+.env
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+.neon

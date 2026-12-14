@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 44" fill="none">
+  <defs>
+    <linearGradient id="spGrad" x1="0" y1="0" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="40" height="40" rx="11" fill="url(#spGrad)" />
+  <path d="M22 9.5L25.4 17.6L34 18.4L27.4 24.1L29.4 32.5L22 28L14.6 32.5L16.6 24.1L10 18.4L18.6 17.6L22 9.5Z" fill="#ffffff" />
+  <text x="52" y="28" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="21" font-weight="800" letter-spacing="-0.03em">Starpro<tspan fill="#38bdf8">SMM</tspan></text>
+</svg>

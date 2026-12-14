@@ -1,0 +1,204 @@
+import { Router, type Request, type Response } from 'express';
+import { getClientIp } from '../middleware/auth.js';
+import {
+  getEffectiveServiceRate,
+  OrderValidationError,
+  placeOrder,
+} from '../services/orderService.js';
+import { isModuleEnabled } from '../services/settings.js';
+import { logActivity } from '../services/audit.js';
+
+export const smmApiV2Router = Router();
+
+function formatPackageType(pkg: string): string {
+  switch (pkg) {
+    case 'package':
+      return 'Package';
+    case 'custom_comments':
+      return 'Custom Comments';
+    case 'subscriptions':
+      return 'Subscriptions';
+    default:
+      return 'Default';
+  }
+}
+
+async function handleApiV2(req: Request, res: Response): Promise<void> {
+  if (!(await isModuleEnabled(req.db, 'api_v2'))) {
+    res.status(403).json({ error: 'API v2 is disabled.' });
+    return;
+  }
+
+  const input = { ...(req.query as Record<string, string>), ...(req.body as Record<string, string>) };
+  const key = String(input.key || '').trim();
+  const action = String(input.action || '').trim().toLowerCase();
+
+  if (!key || !action) {
+    res.status(400).json({ error: 'Incorrect request: key and action are required.' });
+    return;
+  }
+
+  const user = await req.db.queryOne<{
+    id: number;
+    balance: number;
+    currency_code: string;
+    status: string;
+  }>('SELECT id, balance, currency_code, status FROM users WHERE api_key = ?', [key]);
+
+  if (!user) {
+    res.status(401).json({ error: 'Invalid API key' });
+    return;
+  }
+  if (user.status !== 'active') {
+    res.status(403).json({ error: 'Account suspended' });
+    return;
+  }
+
+  if (action === 'balance') {
+    res.json({ balance: Number(user.balance).toFixed(4), currency: user.currency_code || 'USD' });
+    return;
+  }
+
+  if (action === 'services') {
+    const rows = await req.db.query<Record<string, unknown>>(
+      `SELECT s.id, s.name, s.package_type, s.rate_per_1000, s.min_qty, s.max_qty,
+              s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled, c.name as category_name
+       FROM services s
+       JOIN categories c ON c.id = s.category_id
+       WHERE s.is_active = 1 AND c.is_active = 1 AND c.is_secret = 0
+       ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC`
+    );
+
+    const payload = await Promise.all(
+      rows.map(async (s) => ({
+        service: Number(s.id),
+        name: String(s.name),
+        type: formatPackageType(String(s.package_type)),
+        category: String(s.category_name),
+        rate: (
+          await getEffectiveServiceRate(req.db, user.id, Number(s.id), Number(s.rate_per_1000))
+        ).toFixed(4),
+        min: String(s.min_qty),
+        max: String(s.max_qty),
+        dripfeed: Boolean(s.dripfeed_enabled),
+        refill: Boolean(s.refill_enabled),
+        cancel: Boolean(s.cancel_enabled),
+      }))
+    );
+    res.json(payload);
+    return;
+  }
+
+  if (action === 'add') {
+    try {
+      const result = await placeOrder(req.db, {
+        userId: user.id,
+        serviceId: Number(input.service),
+        link: String(input.link || ''),
+        quantity: input.quantity ? Number(input.quantity) : undefined,
+        comments: input.comments ? String(input.comments) : undefined,
+        isDripfeed: Boolean(input.runs && input.interval),
+        runs: input.runs ? Number(input.runs) : undefined,
+        interval: input.interval ? Number(input.interval) : undefined,
+        subUsername: input.username ? String(input.username) : undefined,
+        subPosts: input.posts ? Number(input.posts) : undefined,
+        subMin: input.min ? Number(input.min) : undefined,
+        subMax: input.max ? Number(input.max) : undefined,
+        subDelay: input.delay ? Number(input.delay) : undefined,
+        subExpiry: input.expiry ? String(input.expiry) : undefined,
+        ipAddress: getClientIp(req),
+      });
+      res.json({ order: result.orderId });
+    } catch (err) {
+      if (err instanceof OrderValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to create order.' });
+    }
+    return;
+  }
+
+  if (action === 'status') {
+    if (input.orders) {
+      const ids = String(input.orders)
+        .split(',')
+        .map((id) => Number(id.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .slice(0, 100);
+      const out: Record<string, unknown> = {};
+      for (const id of ids) {
+        const row = await req.db.queryOne<{
+          id: number;
+          charge: number;
+          start_count: number;
+          status: string;
+          remains: number;
+        }>('SELECT id, charge, start_count, status, remains FROM orders WHERE id = ? AND user_id = ?', [
+          id,
+          user.id,
+        ]);
+        out[String(id)] = row
+          ? {
+              charge: Number(row.charge).toFixed(4),
+              start_count: String(row.start_count),
+              status: row.status,
+              remains: String(row.remains),
+              currency: user.currency_code || 'USD',
+            }
+          : { error: 'Incorrect order ID' };
+      }
+      res.json(out);
+      return;
+    }
+
+    const orderId = Number(input.order);
+    const row = await req.db.queryOne<{
+      id: number;
+      charge: number;
+      start_count: number;
+      status: string;
+      remains: number;
+    }>('SELECT id, charge, start_count, status, remains FROM orders WHERE id = ? AND user_id = ?', [
+      orderId,
+      user.id,
+    ]);
+
+    if (!row) {
+      res.status(404).json({ error: 'Incorrect order ID' });
+      return;
+    }
+    res.json({
+      charge: Number(row.charge).toFixed(4),
+      start_count: String(row.start_count),
+      status: row.status,
+      remains: String(row.remains),
+      currency: user.currency_code || 'USD',
+    });
+    return;
+  }
+
+  if (action === 'refill' || action === 'cancel') {
+    const orderId = Number(input.order);
+    const order = await req.db.queryOne<{ id: number }>(
+      'SELECT id FROM orders WHERE id = ? AND user_id = ?',
+      [orderId, user.id]
+    );
+    if (!order) {
+      res.status(404).json({ error: 'Incorrect order ID' });
+      return;
+    }
+    const ins = await req.db.execute(
+      'INSERT INTO order_tasks (order_id, user_id, task_type, status) VALUES (?, ?, ?, ?)',
+      [orderId, user.id, action, 'pending']
+    );
+    await logActivity(req.db, user.id, `api_${action}_requested`, `Order #${orderId}`, getClientIp(req));
+    res.json({ [action]: ins.lastInsertRowid });
+    return;
+  }
+
+  res.status(400).json({ error: 'Unsupported API action.' });
+}
+
+smmApiV2Router.get('/', handleApiV2);
+smmApiV2Router.post('/', handleApiV2);

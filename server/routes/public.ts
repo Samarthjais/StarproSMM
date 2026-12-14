@@ -1,0 +1,107 @@
+import { Router } from 'express';
+import { getPublicSiteConfig } from '../services/settings.js';
+import { sha256 } from '../utils/crypto.js';
+import { getClientIp } from '../middleware/auth.js';
+
+export const publicRouter = Router();
+
+publicRouter.get('/bootstrap', async (req, res) => {
+  const site = await getPublicSiteConfig(req.db);
+  const currencies = await req.db.query(
+    'SELECT id, code, symbol, rate_to_usd, is_default, is_active FROM currencies WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
+  );
+  const modules = await req.db.query('SELECT key, name, description, enabled FROM modules');
+  const news = await req.db.query(
+    'SELECT id, badge, title, content, created_at FROM news_updates ORDER BY id DESC LIMIT 10'
+  );
+
+  res.json({ site, currencies, modules, news });
+});
+
+publicRouter.get('/services', async (req, res) => {
+  const search = String(req.query.q || '').trim().toLowerCase();
+  const categoryId = Number(req.query.category_id || 0);
+
+  const categories = await req.db.query(
+    'SELECT id, name, icon, sort_order FROM categories WHERE is_active = 1 AND is_secret = 0 ORDER BY sort_order ASC, id ASC'
+  );
+
+  let sql = `
+    SELECT s.id, s.category_id, s.name, s.description, s.package_type,
+           s.rate_per_1000, s.min_qty, s.max_qty, s.dripfeed_enabled,
+           s.refill_enabled, s.cancel_enabled, s.speed_badge, s.is_featured, s.sort_order,
+           c.name as category_name
+    FROM services s
+    JOIN categories c ON c.id = s.category_id
+    WHERE s.is_active = 1 AND c.is_active = 1 AND c.is_secret = 0
+  `;
+  const params: (string | number)[] = [];
+  if (categoryId > 0) {
+    sql += ' AND s.category_id = ?';
+    params.push(categoryId);
+  }
+  if (search) {
+    const numId = Number(search);
+    if (Number.isInteger(numId) && numId > 0) {
+      sql += ' AND (LOWER(s.name) LIKE ? OR LOWER(s.description) LIKE ? OR s.id = ?)';
+      params.push(`%${search}%`, `%${search}%`, numId);
+    } else {
+      sql += ' AND (LOWER(s.name) LIKE ? OR LOWER(s.description) LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`);
+    }
+  }
+  sql += ' ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC';
+
+  const services = await req.db.query(sql, params);
+  res.json({ categories, services });
+});
+
+publicRouter.get('/pages/:slug', async (req, res) => {
+  const page = await req.db.queryOne(
+    'SELECT slug, title, content, updated_at FROM cms_pages WHERE slug = ? AND is_published = 1',
+    [req.params.slug]
+  );
+  if (!page) {
+    res.status(404).json({ error: 'Page not found.' });
+    return;
+  }
+  res.json({ page });
+});
+
+publicRouter.get('/blog', async (req, res) => {
+  const posts = await req.db.query(
+    'SELECT id, slug, title, excerpt, cover_image, created_at FROM blog_posts WHERE is_published = 1 ORDER BY id DESC'
+  );
+  res.json({ posts });
+});
+
+publicRouter.get('/blog/:slug', async (req, res) => {
+  const post = await req.db.queryOne(
+    'SELECT id, slug, title, excerpt, content, cover_image, created_at FROM blog_posts WHERE slug = ? AND is_published = 1',
+    [req.params.slug]
+  );
+  if (!post) {
+    res.status(404).json({ error: 'Blog post not found.' });
+    return;
+  }
+  res.json({ post });
+});
+
+publicRouter.post('/referral-click', async (req, res) => {
+  const code = String(req.body?.code || '').trim();
+  if (!code) {
+    res.json({ ok: false });
+    return;
+  }
+  const ref = await req.db.queryOne<{ id: number }>(
+    'SELECT id FROM users WHERE referral_code = ?',
+    [code]
+  );
+  if (ref) {
+    await req.db.execute('INSERT INTO referral_clicks (referrer_id, ip_hash) VALUES (?, ?)', [
+      ref.id,
+      sha256(getClientIp(req)),
+    ]);
+  }
+  res.json({ ok: true });
+});

@@ -1,0 +1,8 @@
+{
+  "name": "StarproSMM",
+  "description": "Independent, production-ready Social Media Marketing (SMM) Panel platform for automated social growth, API reselling, drip-feed campaigns, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
