@@ -44,4 +44,12 @@ export const config = {
   encryptionKey: resolveSecret('ENCRYPTION_KEY', 'starprosmm-dev-encryption-key'),
   cookieSecure: process.env.COOKIE_SECURE === 'true',
   sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168)),
+  supabaseUrl: (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+  supabasePublishableKey: (
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim(),
+  supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
 };

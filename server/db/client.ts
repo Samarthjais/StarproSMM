@@ -42,9 +42,15 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
       if (pool) {
         await pool.end().catch(() => {});
       }
+      let safeHost = 'configured host';
+      try {
+        safeHost = new URL(databaseUrl).hostname;
+      } catch {
+        safeHost = 'invalid DATABASE_URL format';
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
       console.warn(
-        '[StarproSMM] PostgreSQL unavailable, falling back to local SQLite:',
-        err instanceof Error ? err.message : String(err)
+        `[StarproSMM] PostgreSQL (${safeHost}) unavailable (${errMsg.replace(/postgresql:\/\/[^\s]+/gi, '[redacted]')}), falling back to local SQLite.`
       );
     }
   }
@@ -61,8 +67,15 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
   }
-  const { DatabaseSync } = await import('node:sqlite');
-  const rawDb = new DatabaseSync(targetPath);
+  let DatabaseSyncCtor: typeof import('node:sqlite').DatabaseSync;
+  try {
+    ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
+  } catch {
+    throw new Error(
+      'Unable to connect to PostgreSQL (DATABASE_URL) and built-in node:sqlite requires Node.js 22+. Set a valid DATABASE_URL or upgrade Node to v22+.'
+    );
+  }
+  const rawDb = new DatabaseSyncCtor(targetPath);
   rawDb.exec('PRAGMA journal_mode = WAL;');
   rawDb.exec('PRAGMA foreign_keys = ON;');
   rawDb.exec('PRAGMA busy_timeout = 5000;');

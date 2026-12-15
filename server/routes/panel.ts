@@ -10,6 +10,7 @@ import { getSettingsMap, isModuleEnabled } from '../services/settings.js';
 import { generateApiKey, hashPassword, verifyPassword } from '../utils/crypto.js';
 import { logActivity } from '../services/audit.js';
 import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
+import { syncProfileUpdateToSupabase } from '../services/supabaseClient.js';
 
 export const panelRouter = Router();
 
@@ -755,6 +756,30 @@ panelRouter.put('/account', async (req, res) => {
       req.user!.id,
     ]
   );
+
+  const updated = await req.db.queryOne<{
+    supabase_uid: string | null;
+    username: string;
+    email: string;
+    first_name: string;
+    last_name: string;
+    phone: string;
+    referral_code: string;
+  }>(
+    'SELECT supabase_uid, username, email, first_name, last_name, phone, referral_code FROM users WHERE id = ?',
+    [req.user!.id]
+  );
+
+  if (updated?.supabase_uid) {
+    await syncProfileUpdateToSupabase(req.db, updated.supabase_uid, {
+      username: updated.username,
+      email: updated.email,
+      first_name: updated.first_name,
+      last_name: updated.last_name,
+      phone: updated.phone,
+      referral_code: updated.referral_code,
+    });
+  }
 
   res.json({ ok: true });
 });

@@ -91,11 +91,11 @@ export function createSqliteAdapter(rawDb: import('node:sqlite').DatabaseSync): 
   return client;
 }
 
-const NO_ID_TABLES = new Set(['settings', 'schema_migrations']);
+const NO_ID_TABLES = new Set(['settings', 'schema_migrations', 'profiles', 'sessions']);
 
 function maybeAddReturningId(sql: string): string {
   const trimmed = sql.trim();
-  const match = /^INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)/i.exec(trimmed);
+  const match = /^INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)/i.exec(trimmed);
   if (!match) return sql;
   const table = match[1].toLowerCase();
   if (NO_ID_TABLES.has(table) || /\bRETURNING\b/i.test(trimmed)) {
@@ -118,8 +118,8 @@ function makePgRunner(runner: Pool | PoolClient, pool: Pool): DbClient {
     async execute(sql: string, params: unknown[] = []): Promise<ExecuteResult> {
       const pgSql = toPgPlaceholders(maybeAddReturningId(sql));
       const res = await runner.query(pgSql, params);
-      const insertedId =
-        res.rows && res.rows[0] && 'id' in res.rows[0] ? Number(res.rows[0].id) : 0;
+      const rawId = res.rows && res.rows[0] && 'id' in res.rows[0] ? Number(res.rows[0].id) : 0;
+      const insertedId = Number.isFinite(rawId) ? rawId : 0;
       return {
         lastInsertRowid: insertedId,
         changes: Number(res.rowCount || 0),

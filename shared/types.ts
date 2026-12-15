@@ -86,6 +86,7 @@ export interface SafeUser {
   currency_code: string;
   referral_code: string;
   email_verified: number;
+  supabase_uid?: string | null;
   last_login_at: string | null;
   created_at: string;
 }

@@ -21,6 +21,7 @@ export function AdminUsersTab() {
   const [newForm, setNewForm] = useState({
     username: '',
     email: '',
+    phone: '',
     password: '',
     role: 'user',
     balance: '0',
@@ -47,7 +48,7 @@ export function AdminUsersTab() {
         method: 'POST',
         body: JSON.stringify({ ...newForm, balance: Number(newForm.balance || 0) }),
       });
-      setNewForm({ username: '', email: '', password: '', role: 'user', balance: '0' });
+      setNewForm({ username: '', email: '', phone: '', password: '', role: 'user', balance: '0' });
       setMsg('User created.');
       await load();
     } catch (err) {
@@ -101,12 +102,14 @@ export function AdminUsersTab() {
           <div className="grid grid-cols-2 gap-2">
             <input required placeholder="Username" value={newForm.username} onChange={(e) => setNewForm({ ...newForm, username: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <input required type="email" placeholder="Email" value={newForm.email} onChange={(e) => setNewForm({ ...newForm, email: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+            <input placeholder="Phone / WhatsApp (optional)" value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <input required type="password" minLength={8} placeholder="Password (8+ chars)" value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <select value={newForm.role} onChange={(e) => setNewForm({ ...newForm, role: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
               <option value="user">User</option>
               <option value="staff">Staff</option>
               <option value="superadmin">Superadmin</option>
             </select>
+            <input type="number" step="0.01" min="0" placeholder="Initial Balance ($)" value={newForm.balance} onChange={(e) => setNewForm({ ...newForm, balance: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
           </div>
           <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">Add Account</button>
         </form>
@@ -192,8 +195,20 @@ export function AdminUsersTab() {
               <tr key={u.id}>
                 <td className="p-3 font-mono">#{u.id}</td>
                 <td className="p-3">
-                  <div className="font-semibold">{u.username}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">{u.username}</span>
+                    {u.supabase_uid && (
+                      <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Supabase
+                      </span>
+                    )}
+                  </div>
                   <div className="text-slate-400">{u.email}</div>
+                  {(u.first_name || u.last_name || u.phone) && (
+                    <div className="text-[11px] text-slate-500">
+                      {[ `${u.first_name || ''} ${u.last_name || ''}`.trim(), u.phone ].filter(Boolean).join(' • ')}
+                    </div>
+                  )}
                 </td>
                 <td className="p-3 uppercase font-mono">{u.role}</td>
                 <td className="p-3 text-emerald-300 font-semibold">${u.balance.toFixed(2)}</td>

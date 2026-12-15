@@ -22,6 +22,7 @@ import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
 import { logActivity, logGuard } from '../services/audit.js';
 import { sendMail } from '../services/mail.js';
 import { nowSqlStr, offsetHoursSqlStr } from '../db/adapter.js';
+import { linkSupabaseOnLogin, syncSignupToSupabase } from '../services/supabaseClient.js';
 
 export const authRouter = Router();
 
@@ -197,14 +198,25 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
   const now = nowSqlStr();
   const defaultCurrency = settings.default_currency || 'USD';
   const emailVerified = settings.email_verification_required === '1' ? 0 : 1;
+  const userReferralCode = generateReferralCode(username);
+
+  const supabaseSync = await syncSignupToSupabase(req.db, {
+    email,
+    password,
+    username,
+    first_name,
+    last_name,
+    phone,
+    referral_code: userReferralCode,
+  });
 
   const userId = await req.db.transaction(async (tx) => {
     const insertRes = await tx.execute(
       `INSERT INTO users (
         username, email, password_hash, first_name, last_name, phone, role, permissions_json,
         status, balance, api_key, currency_code, referral_code, referred_by, email_verified,
-        last_login_at, last_login_ip
-      ) VALUES (?, ?, ?, ?, ?, ?, 'user', '{}', 'active', 0, ?, ?, ?, ?, ?, ?, ?)`,
+        supabase_uid, last_login_at, last_login_ip
+      ) VALUES (?, ?, ?, ?, ?, ?, 'user', '{}', 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         username,
         email,
@@ -214,9 +226,10 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
         phone,
         generateApiKey(),
         defaultCurrency,
-        generateReferralCode(username),
+        userReferralCode,
         referrerId,
         emailVerified,
+        supabaseSync.supabaseUid,
         now,
         ip,
       ]
@@ -228,7 +241,11 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
 
   const row = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [userId]))!;
   const csrfToken = await createSessionCookies(req, res, userId);
-  res.status(201).json({ user: toSafeUser(row), csrfToken });
+  res.status(201).json({
+    user: toSafeUser(row),
+    csrfToken,
+    supabase_synced: supabaseSync.synced,
+  });
 });
 
 const loginSchema = z.object({
@@ -270,11 +287,15 @@ authRouter.post('/login', authLimiter, async (req, res) => {
     return;
   }
 
-  await req.db.execute('UPDATE users SET last_login_at = ?, last_login_ip = ? WHERE id = ?', [
-    nowSqlStr(),
-    ip,
-    row.id,
-  ]);
+  let linkedUid = row.supabase_uid ?? null;
+  if (!linkedUid) {
+    linkedUid = await linkSupabaseOnLogin(row.email, password);
+  }
+
+  await req.db.execute(
+    'UPDATE users SET last_login_at = ?, last_login_ip = ?, supabase_uid = COALESCE(supabase_uid, ?) WHERE id = ?',
+    [nowSqlStr(), ip, linkedUid, row.id]
+  );
 
   await logActivity(req.db, row.id, 'login', `Signed in as ${row.username} (${row.role})`, ip);
   const updated = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [row.id]))!;

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
   verify_token_hash TEXT,
   last_login_at TEXT,
   last_login_ip TEXT,
+  supabase_uid TEXT,
   created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
@@ -336,11 +337,93 @@ CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
 CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id, updated_at);
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON public.users(supabase_uid) WHERE supabase_uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_guard_created ON guard_logs(created_at);
 
+-- Supabase Auth linked profiles table with Row Level Security (RLS) and auto-sync trigger
+-- Runs automatically on Supabase (where auth.users exists) and safely skips on plain PostgreSQL
+DO $supabase$
+BEGIN
+  IF to_regclass('auth.users') IS NOT NULL THEN
+    CREATE TABLE IF NOT EXISTS public.profiles (
+      id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+      username TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      first_name TEXT NOT NULL DEFAULT '',
+      last_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      referral_code TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'profiles' AND policyname = 'Users can view own profile'
+    ) THEN
+      CREATE POLICY "Users can view own profile" ON public.profiles
+        FOR SELECT USING (auth.uid() = id);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'profiles' AND policyname = 'Users can update own profile'
+    ) THEN
+      CREATE POLICY "Users can update own profile" ON public.profiles
+        FOR UPDATE USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'profiles' AND policyname = 'Users can insert own profile'
+    ) THEN
+      CREATE POLICY "Users can insert own profile" ON public.profiles
+        FOR INSERT WITH CHECK (auth.uid() = id);
+    END IF;
+
+    CREATE OR REPLACE FUNCTION public.handle_new_user()
+    RETURNS TRIGGER
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public
+    AS $fn$
+    BEGIN
+      INSERT INTO public.profiles (id, username, email, first_name, last_name, phone, referral_code, updated_at)
+      VALUES (
+        NEW.id,
+        COALESCE(NEW.raw_user_meta_data->>'username', ''),
+        COALESCE(NEW.email, ''),
+        COALESCE(NEW.raw_user_meta_data->>'first_name', ''),
+        COALESCE(NEW.raw_user_meta_data->>'last_name', ''),
+        COALESCE(NEW.raw_user_meta_data->>'phone', ''),
+        COALESCE(NEW.raw_user_meta_data->>'referral_code', ''),
+        NOW()
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        username = EXCLUDED.username,
+        email = EXCLUDED.email,
+        first_name = EXCLUDED.first_name,
+        last_name = EXCLUDED.last_name,
+        phone = EXCLUDED.phone,
+        referral_code = EXCLUDED.referral_code,
+        updated_at = NOW();
+      RETURN NEW;
+    END;
+    $fn$;
+
+    DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+    CREATE TRIGGER on_auth_user_created
+      AFTER INSERT ON auth.users
+      FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+  END IF;
+END
+$supabase$;
+
 INSERT INTO schema_migrations (version, name, applied_at)
-VALUES (1, 'initial_starprosmm_schema', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+VALUES
+  (1, 'initial_starprosmm_schema', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (2, 'add_users_supabase_uid', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

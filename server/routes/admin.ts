@@ -29,6 +29,7 @@ import { dispatchOrderToProvider, syncProviderOrders } from '../services/orderSe
 import { sendMail } from '../services/mail.js';
 import { config } from '../config.js';
 import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
+import { getSupabaseStatus, syncSignupToSupabase } from '../services/supabaseClient.js';
 
 export const adminRouter = Router();
 
@@ -72,6 +73,11 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
     [since14]
   );
 
+  const linkedRow = await req.db.queryOne<{ c: number | string }>(
+    'SELECT COUNT(*) as c FROM users WHERE supabase_uid IS NOT NULL'
+  );
+  const supabaseStatus = getSupabaseStatus();
+
   res.json({
     kpis: {
       users_count: Number(usersRow?.c || 0),
@@ -83,6 +89,12 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
       pending_deposits: Number(paymentSummary?.pending_deposits || 0),
       open_tickets: Number(openTicketsRow?.c || 0),
       pending_tasks: Number(pendingTasksRow?.c || 0),
+    },
+    database: {
+      dialect: req.db.dialect,
+      supabase_configured: supabaseStatus.configured,
+      supabase_host: supabaseStatus.project_host,
+      supabase_linked_users: Number(linkedRow?.c || 0),
     },
     dailySeries: dailySeries.map((d) => ({
       day: d.day,
@@ -112,6 +124,7 @@ const createUserSchema = z.object({
   password: z.string().min(8).max(128),
   first_name: z.string().trim().max(60).optional().default(''),
   last_name: z.string().trim().max(60).optional().default(''),
+  phone: z.string().trim().max(30).optional().default(''),
   role: z.enum(['user', 'staff', 'superadmin']).default('user'),
   permissions: z.record(z.boolean()).optional().default({}),
   balance: z.coerce.number().min(0).default(0),
@@ -139,22 +152,35 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
     return;
   }
 
+  const referralCode = generateReferralCode(d.username);
+  const supabaseSync = await syncSignupToSupabase(req.db, {
+    email: d.email,
+    password: d.password,
+    username: d.username,
+    first_name: d.first_name,
+    last_name: d.last_name,
+    phone: d.phone,
+    referral_code: referralCode,
+  });
+
   const ins = await req.db.execute(
     `INSERT INTO users (
-      username, email, password_hash, first_name, last_name, role, permissions_json,
-      status, balance, api_key, currency_code, referral_code, email_verified
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 'USD', ?, 1)`,
+      username, email, password_hash, first_name, last_name, phone, role, permissions_json,
+      status, balance, api_key, currency_code, referral_code, email_verified, supabase_uid
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 'USD', ?, 1, ?)`,
     [
       d.username,
       d.email,
       hashPassword(d.password),
       d.first_name,
       d.last_name,
+      d.phone,
       d.role,
       JSON.stringify(d.role === 'superadmin' ? { all: true } : d.permissions),
       d.balance,
       generateApiKey(),
-      generateReferralCode(d.username),
+      referralCode,
+      supabaseSync.supabaseUid,
     ]
   );
 

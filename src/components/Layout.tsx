@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import {
-  LayoutDashboard,
   ShoppingCart,
   Layers,
   ListOrdered,
@@ -14,7 +13,6 @@ import {
   Globe,
   Code2,
   UserCog,
-  ShieldCheck,
   LogOut,
   Menu,
   X,
@@ -63,7 +61,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             We are upgrading our infrastructure to serve you faster. Please check back shortly.
           </p>
           <div className="pt-2">
-            <Link to="/login" className="text-xs text-cyan-400 hover:underline">
+            <Link to="/admin" className="text-xs text-cyan-400 hover:underline">
               Administrator Sign In
             </Link>
           </div>
@@ -178,15 +176,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 >
                   {formatMoney(user.balance)}
                 </Link>
-                {isAdmin && (
-                  <Link
-                    to="/admin"
-                    className="inline-flex items-center gap-1.5 rounded-lg brand-btn px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:opacity-95"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Admin</span>
-                  </Link>
-                )}
                 <button
                   type="button"
                   onClick={handleLogout}
@@ -215,16 +204,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
-
-      {site?.needs_admin_setup && (
-        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2.5 text-center text-xs text-amber-200">
-          First-run setup: No Super Admin exists yet.{' '}
-          <Link to="/setup-admin" className="font-semibold underline text-amber-100">
-            Create your Super Admin account now
-          </Link>
-          .
-        </div>
-      )}
 
       {/* Main Content Area */}
       <div className="flex-1 max-w-7xl w-full mx-auto px-4 py-6 flex gap-6">
@@ -267,22 +246,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   </NavLink>
                 );
               })}
-              {isAdmin && (
-                <NavLink
-                  to="/admin"
-                  onClick={() => setSidebarOpen(false)}
-                  className={({ isActive }) =>
-                    `flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition mt-2 border border-indigo-500/30 ${
-                      isActive
-                        ? 'brand-btn text-white'
-                        : 'text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20'
-                    }`
-                  }
-                >
-                  <LayoutDashboard className="h-4 w-4 shrink-0" />
-                  <span>Admin Dashboard</span>
-                </NavLink>
-              )}
             </div>
           </aside>
         )}

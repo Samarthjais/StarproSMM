@@ -19,6 +19,7 @@ export interface DbUserRow {
   referral_code: string;
   referred_by: number | null;
   email_verified: number;
+  supabase_uid?: string | null;
   last_login_at: string | null;
   last_login_ip: string | null;
   created_at: string;
@@ -48,6 +49,7 @@ export function toSafeUser(row: DbUserRow): SafeUser {
     currency_code: row.currency_code,
     referral_code: row.referral_code,
     email_verified: row.email_verified,
+    supabase_uid: row.supabase_uid ?? null,
     last_login_at: row.last_login_at,
     created_at: row.created_at,
   };

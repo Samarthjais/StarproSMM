@@ -33,14 +33,20 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useApp();
-  if (loading) return <div className="py-12 text-center text-slate-400">Loading...</div>;
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
+        Loading Admin Console...
+      </div>
+    );
+  }
   if (!user || (user.role !== 'superadmin' && user.role !== 'staff')) {
     return <AdminLoginPage />;
   }
   return <>{children}</>;
 }
 
-function AppRoutes() {
+function StorefrontRoutes() {
   return (
     <Layout>
       <Routes>
@@ -49,7 +55,6 @@ function AppRoutes() {
         <Route path="/signup" element={<SignupPage />} />
         <Route path="/neon-auth" element={<NeonAuthPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
-        <Route path="/setup-admin" element={<SetupAdminPage />} />
         <Route path="/services" element={<ServicesPage />} />
         <Route path="/faq" element={<CmsPage slug="faq" />} />
         <Route path="/terms" element={<CmsPage slug="terms" />} />
@@ -153,17 +158,26 @@ function AppRoutes() {
             </ProtectedRoute>
           }
         />
-        <Route
-          path="/admin/*"
-          element={
-            <AdminRoute>
-              <AdminDashboard />
-            </AdminRoute>
-          }
-        />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Layout>
+  );
+}
+
+function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/setup-admin" element={<SetupAdminPage />} />
+      <Route
+        path="/admin/*"
+        element={
+          <AdminRoute>
+            <AdminDashboard />
+          </AdminRoute>
+        }
+      />
+      <Route path="/*" element={<StorefrontRoutes />} />
+    </Routes>
   );
 }
 

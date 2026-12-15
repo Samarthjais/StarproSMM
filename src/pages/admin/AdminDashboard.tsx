@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
   Users,
@@ -10,8 +11,15 @@ import {
   Palette,
   Settings,
   ShieldAlert,
+  Database,
+  ShieldCheck,
+  LogOut,
+  Menu,
+  X,
+  ExternalLink,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { useApp } from '@/context/AppContext';
 import {
   AdminOrdersTab,
   AdminProvidersTab,
@@ -38,121 +46,328 @@ type AdminTab =
   | 'settings'
   | 'logs';
 
+interface NavGroup {
+  label: string;
+  items: Array<{ id: AdminTab; path: string; label: string; icon: typeof BarChart3 }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Operations',
+    items: [
+      { id: 'overview', path: '/admin', label: 'Overview', icon: BarChart3 },
+      { id: 'users', path: '/admin/users', label: 'Users', icon: Users },
+      { id: 'orders', path: '/admin/orders', label: 'Orders', icon: ShoppingBag },
+    ],
+  },
+  {
+    label: 'Catalog & Supply',
+    items: [
+      { id: 'services', path: '/admin/services', label: 'Services', icon: Package },
+      { id: 'providers', path: '/admin/providers', label: 'Providers', icon: Server },
+    ],
+  },
+  {
+    label: 'Finance & Support',
+    items: [
+      { id: 'payments', path: '/admin/payments', label: 'Payments', icon: CreditCard },
+      { id: 'tickets', path: '/admin/tickets', label: 'Tickets', icon: LifeBuoy },
+    ],
+  },
+  {
+    label: 'Platform',
+    items: [
+      { id: 'appearance', path: '/admin/appearance', label: 'Appearance & CMS', icon: Palette },
+      { id: 'settings', path: '/admin/settings', label: 'Settings & Modules', icon: Settings },
+      { id: 'logs', path: '/admin/logs', label: 'Logs & Backups', icon: ShieldAlert },
+    ],
+  },
+];
+
+const ALL_TABS = NAV_GROUPS.flatMap((g) => g.items);
+
+function resolveTabFromPath(pathname: string): AdminTab {
+  const segment = pathname.replace(/^\/admin\/?/, '').split('/')[0]?.toLowerCase() || '';
+  const match = ALL_TABS.find((t) => t.id === segment);
+  return match ? match.id : 'overview';
+}
+
 export function AdminDashboard() {
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const { site, user, bootError, refreshAll } = useApp();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const tab = resolveTabFromPath(location.pathname);
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [kpis, setKpis] = useState<Record<string, number>>({});
+  const [dbInfo, setDbInfo] = useState<{
+    dialect: 'postgres' | 'sqlite';
+    supabase_configured: boolean;
+    supabase_host: string | null;
+    supabase_linked_users: number;
+  } | null>(null);
   const [series, setSeries] = useState<Array<{ day: string; orders: number; revenue: number }>>([]);
+  const [loadingOverview, setLoadingOverview] = useState(false);
 
   useEffect(() => {
     if (tab === 'overview') {
-      void apiFetch<{ kpis: Record<string, number>; dailySeries: typeof series }>(
-        '/api/admin/reports'
-      )
+      setLoadingOverview(true);
+      void apiFetch<{
+        kpis: Record<string, number>;
+        database?: {
+          dialect: 'postgres' | 'sqlite';
+          supabase_configured: boolean;
+          supabase_host: string | null;
+          supabase_linked_users: number;
+        };
+        dailySeries: typeof series;
+      }>('/api/admin/reports')
         .then((res) => {
           setKpis(res.kpis);
+          setDbInfo(res.database || null);
           setSeries(res.dailySeries);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setLoadingOverview(false));
     }
   }, [tab]);
 
-  const tabs: Array<{ id: AdminTab; label: string; icon: typeof BarChart3 }> = [
-    { id: 'overview', label: 'Overview', icon: BarChart3 },
-    { id: 'users', label: 'Users', icon: Users },
-    { id: 'services', label: 'Services', icon: Package },
-    { id: 'providers', label: 'Providers', icon: Server },
-    { id: 'orders', label: 'Orders', icon: ShoppingBag },
-    { id: 'payments', label: 'Payments', icon: CreditCard },
-    { id: 'tickets', label: 'Tickets', icon: LifeBuoy },
-    { id: 'appearance', label: 'Appearance & CMS', icon: Palette },
-    { id: 'settings', label: 'Settings & Modules', icon: Settings },
-    { id: 'logs', label: 'Logs & Backups', icon: ShieldAlert },
-  ];
+  async function handleAdminSignOut() {
+    await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    await refreshAll();
+    navigate('/admin', { replace: true });
+  }
+
+  const activeNav = ALL_TABS.find((t) => t.id === tab) || ALL_TABS[0];
+  const roleLabel = user?.role === 'superadmin' ? 'Super Admin' : 'Staff';
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Super Admin Control Center</h1>
-        <p className="text-xs text-slate-400">
-          Manage users, services, providers, orders, payments, branding, modules, and security backups.
-        </p>
-      </div>
-
-      <div className="flex flex-wrap gap-2">
-        {tabs.map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                active
-                  ? 'brand-btn text-white shadow'
-                  : 'border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {tab === 'overview' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <div className="text-xs text-slate-400">Registered Users</div>
-              <div className="text-2xl font-bold mt-1">{kpis.users_count || 0}</div>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <div className="text-xs text-slate-400">Total Orders</div>
-              <div className="text-2xl font-bold mt-1">{kpis.total_orders || 0}</div>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <div className="text-xs text-slate-400">Gross Order Revenue</div>
-              <div className="text-2xl font-bold text-cyan-300 mt-1">
-                ${Number(kpis.total_revenue || 0).toFixed(2)}
-              </div>
-            </div>
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-              <div className="text-xs text-slate-400">Pending Deposits / Tickets</div>
-              <div className="text-2xl font-bold text-amber-300 mt-1">
-                {kpis.pending_deposits || 0} / {kpis.open_tickets || 0}
-              </div>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="font-bold text-sm">14-Day Activity</h2>
-            {series.length === 0 ? (
-              <div className="text-xs text-slate-400">No orders placed in the last 14 days yet.</div>
-            ) : (
-              <div className="space-y-2 text-xs">
-                {series.map((d) => (
-                  <div key={d.day} className="flex items-center justify-between border-t border-slate-800 pt-2">
-                    <span className="font-mono">{d.day}</span>
-                    <span>{d.orders} orders</span>
-                    <span className="font-semibold text-emerald-300">${d.revenue.toFixed(2)}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <button
+          type="button"
+          aria-label="Close sidebar"
+          onClick={() => setMobileMenuOpen(false)}
+          className="fixed inset-0 z-40 bg-black/60 lg:hidden"
+        />
       )}
 
-      {tab === 'users' && <AdminUsersTab />}
-      {tab === 'services' && <AdminServicesTab />}
-      {tab === 'providers' && <AdminProvidersTab />}
-      {tab === 'orders' && <AdminOrdersTab />}
-      {tab === 'payments' && <AdminPaymentsTab />}
-      {tab === 'tickets' && <AdminTicketsTab />}
-      {tab === 'appearance' && <AdminAppearanceTab />}
-      {tab === 'settings' && <AdminSettingsTab />}
-      {tab === 'logs' && <AdminLogsTab />}
+      {/* Standalone 256px Admin Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-64 border-r border-slate-800 bg-slate-950 flex flex-col transition-transform duration-150 lg:static lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-16 px-5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <Link to="/admin" className="flex items-center gap-2.5 min-w-0">
+            <div className="h-8 w-8 rounded-lg brand-btn flex items-center justify-center shrink-0">
+              <ShieldCheck className="h-4 w-4 text-white" />
+            </div>
+            <span className="font-bold text-sm tracking-tight text-white truncate whitespace-nowrap">
+              {site?.site_name || 'StarproSMM'} Admin
+            </span>
+          </Link>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close menu"
+            className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:bg-slate-900 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.label} className="space-y-1">
+              <div className="px-3 pb-1 text-[11px] font-medium text-slate-500">
+                {group.label}
+              </div>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = tab === item.id;
+                return (
+                  <NavLink
+                    key={item.id}
+                    to={item.path}
+                    end={item.id === 'overview'}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'brand-btn text-white'
+                        : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </NavLink>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+
+        <div className="p-3 border-t border-slate-800 space-y-1 shrink-0">
+          <Link
+            to="/"
+            className="flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-slate-400 hover:bg-slate-900 hover:text-slate-200 transition-colors"
+          >
+            <span>Open Storefront</span>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </Link>
+        </div>
+      </aside>
+
+      {/* Main Standalone Admin Workspace */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Clean Single-Row Top Bar */}
+        <header className="sticky top-0 z-30 h-16 border-b border-slate-800 bg-slate-950/90 backdrop-blur-md px-4 lg:px-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open admin menu"
+              className="lg:hidden p-2 rounded-lg border border-slate-800 text-slate-300 hover:bg-slate-900"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-slate-500 whitespace-nowrap hidden sm:inline">Admin Console</span>
+              <span className="text-slate-600 hidden sm:inline" aria-hidden="true">/</span>
+              <h1 className="font-semibold text-slate-100 truncate">{activeNav.label}</h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4 shrink-0">
+            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400 whitespace-nowrap">
+              <span className="font-medium text-slate-200">{user?.username}</span>
+              <span aria-hidden="true">·</span>
+              <span>{roleLabel}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleAdminSignOut()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-rose-500/40 hover:text-rose-300 transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {bootError && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+              <span>{bootError}</span>
+              <button
+                type="button"
+                onClick={() => void refreshAll()}
+                className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-500/30 transition"
+              >
+                Retry Connection
+              </button>
+            </div>
+          )}
+
+          {tab === 'overview' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="text-xs text-slate-400">Registered Users</div>
+                  <div className="text-2xl font-bold tabular-nums mt-1.5">
+                    {loadingOverview ? '—' : kpis.users_count || 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="text-xs text-slate-400">Total Orders</div>
+                  <div className="text-2xl font-bold tabular-nums mt-1.5">
+                    {loadingOverview ? '—' : kpis.total_orders || 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="text-xs text-slate-400">Gross Order Revenue</div>
+                  <div className="text-2xl font-bold text-cyan-300 tabular-nums mt-1.5">
+                    {loadingOverview ? '—' : `$${Number(kpis.total_revenue || 0).toFixed(2)}`}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <div className="text-xs text-slate-400">Pending Deposits · Open Tickets</div>
+                  <div className="text-2xl font-bold text-amber-300 tabular-nums mt-1.5">
+                    {loadingOverview
+                      ? '—'
+                      : `${kpis.pending_deposits || 0} / ${kpis.open_tickets || 0}`}
+                  </div>
+                </div>
+              </div>
+
+              {dbInfo && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 flex flex-wrap items-center justify-between gap-4 text-xs">
+                  <div className="flex items-center gap-3.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 text-cyan-400 shrink-0">
+                      <Database className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <div className="font-semibold text-slate-100">
+                        Database: {dbInfo.dialect === 'postgres' ? 'Supabase PostgreSQL' : 'Local SQLite (Preview Fallback)'}
+                      </div>
+                      <div className="text-slate-400 mt-0.5">
+                        {dbInfo.supabase_configured
+                          ? `Supabase Auth & Profile Sync active (${dbInfo.supabase_host}) · ${dbInfo.supabase_linked_users} synced accounts`
+                          : 'Set DATABASE_URL, SUPABASE_URL, and SUPABASE_PUBLISHABLE_KEY in your host environment variables for cloud Supabase sync.'}
+                      </div>
+                    </div>
+                  </div>
+                  <div
+                    className={`text-xs font-medium ${
+                      dbInfo.dialect === 'postgres' || dbInfo.supabase_configured
+                        ? 'text-emerald-400'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {dbInfo.dialect === 'postgres'
+                      ? 'Cloud Postgres Connected'
+                      : dbInfo.supabase_configured
+                        ? 'Supabase Auth Syncing'
+                        : 'Env Setup Needed'}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-3">
+                <h2 className="font-semibold text-sm text-slate-100">14-Day Order Activity</h2>
+                {series.length === 0 ? (
+                  <div className="text-xs text-slate-400 py-4">
+                    No orders placed in the last 14 days yet.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800 text-xs">
+                    {series.map((d) => (
+                      <div key={d.day} className="flex items-center justify-between py-2.5">
+                        <span className="font-mono tabular-nums text-slate-300">{d.day}</span>
+                        <span className="tabular-nums text-slate-300">{d.orders} orders</span>
+                        <span className="font-mono font-semibold tabular-nums text-emerald-300">
+                          ${d.revenue.toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === 'users' && <AdminUsersTab />}
+          {tab === 'services' && <AdminServicesTab />}
+          {tab === 'providers' && <AdminProvidersTab />}
+          {tab === 'orders' && <AdminOrdersTab />}
+          {tab === 'payments' && <AdminPaymentsTab />}
+          {tab === 'tickets' && <AdminTicketsTab />}
+          {tab === 'appearance' && <AdminAppearanceTab />}
+          {tab === 'settings' && <AdminSettingsTab />}
+          {tab === 'logs' && <AdminLogsTab />}
+        </main>
+      </div>
     </div>
   );
 }

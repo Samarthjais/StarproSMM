@@ -350,6 +350,26 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 2,
+    name: 'add_users_supabase_uid',
+    up: async (db) => {
+      if (db.dialect === 'postgres') {
+        await db.execRaw(`
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users(supabase_uid) WHERE supabase_uid IS NOT NULL;
+        `);
+      } else {
+        const cols = await db.query<{ name: string }>('PRAGMA table_info(users)');
+        if (!cols.some((c) => c.name === 'supabase_uid')) {
+          await db.execRaw('ALTER TABLE users ADD COLUMN supabase_uid TEXT;');
+        }
+        await db.execRaw(
+          'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON users(supabase_uid) WHERE supabase_uid IS NOT NULL;'
+        );
+      }
+    },
+  },
 ];
 
 export async function runMigrations(db: DbClient): Promise<void> {
