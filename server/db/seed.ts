@@ -1,6 +1,7 @@
 import type { DbClient } from './adapter.js';
 import { config } from '../config.js';
 import { generateApiKey, generateReferralCode, hashPassword, encryptSecret } from '../utils/crypto.js';
+import { markInitialSetupLocked } from '../services/adminInstall.js';
 
 const DEFAULT_SETTINGS: Record<string, string> = {
   site_name: 'StarproSMM',
@@ -215,5 +216,14 @@ async function seedWithClient(db: DbClient): Promise<void> {
         [hashPassword(envPass), existing.id]
       );
     }
+    await markInitialSetupLocked(db);
+  }
+
+  // If any superadmin already exists (e.g. existing deployment), ensure first-run setup is permanently locked
+  const existingAdminRow = await db.queryOne<{ c: number | string }>(
+    "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
+  );
+  if (Number(existingAdminRow?.c || 0) > 0) {
+    await markInitialSetupLocked(db);
   }
 }

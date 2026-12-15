@@ -321,35 +321,104 @@ export function ResetPasswordPage() {
   );
 }
 
-export function SetupAdminPage() {
-  const { site, refreshAll } = useApp();
+export function OwnerInstallPage() {
+  const { site, user, loading, refreshAll } = useApp();
   const navigate = useNavigate();
+  const [step, setStep] = useState<'verify' | 'create' | 'locked'>('verify');
+  const [installToken, setInstallToken] = useState('');
+  const [showToken, setShowToken] = useState(false);
   const [form, setForm] = useState({ username: '', email: '', password: '' });
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  if (site && !site.needs_admin_setup) {
-    return <Navigate to="/admin" replace />;
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
+        Loading...
+      </div>
+    );
   }
 
-  async function handleSetup(e: React.FormEvent) {
+  // Never show owner installation to logged-in customers or already-authenticated admins
+  if (user) {
+    const dest = user.role === 'superadmin' || user.role === 'staff' ? '/admin' : '/new-order';
+    return <Navigate to={dest} replace />;
+  }
+
+  async function handleVerifyToken(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ csrfToken: string }>('/api/auth/setup-admin', {
+      await apiFetch<{ verified: boolean }>('/api/admin-install/verify', {
         method: 'POST',
-        body: JSON.stringify(form),
+        body: JSON.stringify({ install_token: installToken.trim() }),
       });
-      if (res.csrfToken) setCsrfToken(res.csrfToken);
-      await refreshAll();
-      navigate('/admin', { replace: true });
+      setStep('create');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Setup failed.');
+      const msg = err instanceof Error ? err.message : 'Verification failed.';
+      if (msg.toLowerCase().includes('permanently disabled')) {
+        setStep('locked');
+      }
+      setError(msg);
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleCompleteInstall(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{ csrfToken: string }>('/api/admin-install/complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          install_token: installToken.trim(),
+          username: form.username.trim(),
+          email: form.email.trim(),
+          password: form.password,
+        }),
+      });
+      if (res.csrfToken) setCsrfToken(res.csrfToken);
+      setInstallToken('');
+      setForm({ username: '', email: '', password: '' });
+      await refreshAll();
+      navigate('/admin', { replace: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Installation failed.';
+      if (msg.toLowerCase().includes('permanently disabled')) {
+        setStep('locked');
+      }
+      setError(msg);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (step === 'locked') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-7 sm:p-8 space-y-5 text-center">
+          <div className="mx-auto h-11 w-11 rounded-xl border border-slate-700 bg-slate-950 flex items-center justify-center text-slate-300">
+            <Lock className="h-5 w-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-xl font-bold tracking-tight">Installation Locked</h1>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              First-run Super Admin installation is permanently disabled for this deployment.
+            </p>
+          </div>
+          <Link
+            to="/admin"
+            className="inline-flex items-center justify-center w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 transition"
+          >
+            Go to Admin Sign In
+          </Link>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -360,9 +429,11 @@ export function SetupAdminPage() {
             <ShieldCheck className="h-5 w-5 text-white" />
           </div>
           <div>
-            <h1 className="text-xl font-bold tracking-tight">Super Admin Setup</h1>
+            <h1 className="text-xl font-bold tracking-tight">
+              {step === 'verify' ? 'Owner Verification' : 'Initialize Super Admin'}
+            </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              One-time account claim for {site?.site_name || 'StarproSMM'} Admin Console
+              {site?.site_name || 'StarproSMM'} · Restricted Owner Installation
             </p>
           </div>
         </div>
@@ -373,68 +444,113 @@ export function SetupAdminPage() {
           </div>
         )}
 
-        <form onSubmit={handleSetup} autoComplete="off" className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Admin User ID
-            </label>
-            <input
-              type="text"
-              required
-              autoComplete="off"
-              value={form.username}
-              onChange={(e) => setForm({ ...form, username: e.target.value })}
-              placeholder="Enter admin ID"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Admin Email
-            </label>
-            <input
-              type="email"
-              required
-              autoComplete="off"
-              value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
-              placeholder="Enter admin email"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Password (minimum 8 characters)
-            </label>
-            <div className="relative">
-              <input
-                type={showPassword ? 'text' : 'password'}
-                required
-                minLength={8}
-                autoComplete="new-password"
-                value={form.password}
-                onChange={(e) => setForm({ ...form, password: e.target.value })}
-                placeholder="Enter password"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((v) => !v)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-              >
-                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
+        {step === 'verify' ? (
+          <form onSubmit={handleVerifyToken} autoComplete="off" className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Server Installation Token
+              </label>
+              <div className="relative">
+                <input
+                  type={showToken ? 'text' : 'password'}
+                  required
+                  autoComplete="off"
+                  value={installToken}
+                  onChange={(e) => setInstallToken(e.target.value)}
+                  placeholder="Enter server ADMIN_SETUP_TOKEN"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowToken((v) => !v)}
+                  aria-label={showToken ? 'Hide token' : 'Show token'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                Only the server owner with access to host environment variables can verify this step.
+              </p>
             </div>
-          </div>
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 transition"
-          >
-            {submitting ? 'Creating Super Admin...' : 'Create Super Admin Account'}
-          </button>
-        </form>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 transition"
+            >
+              {submitting ? 'Verifying Token...' : 'Verify Owner Token'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleCompleteInstall} autoComplete="off" className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Super Admin User ID
+              </label>
+              <input
+                type="text"
+                required
+                autoComplete="off"
+                value={form.username}
+                onChange={(e) => setForm({ ...form, username: e.target.value })}
+                placeholder="Enter admin ID"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Super Admin Email
+              </label>
+              <input
+                type="email"
+                required
+                autoComplete="off"
+                value={form.email}
+                onChange={(e) => setForm({ ...form, email: e.target.value })}
+                placeholder="Enter admin email"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Password (minimum 8 characters)
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={form.password}
+                  onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  placeholder="Enter strong password"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 transition"
+            >
+              {submitting ? 'Completing Installation...' : 'Create Super Admin & Lock Setup'}
+            </button>
+          </form>
+        )}
+
+        <div className="pt-2 border-t border-slate-800 text-center">
+          <Link to="/admin" className="text-xs text-slate-400 hover:text-cyan-400 transition">
+            Back to Admin Sign In
+          </Link>
+        </div>
       </div>
     </div>
   );
@@ -447,10 +563,6 @@ export function AdminLoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-
-  if (site?.needs_admin_setup) {
-    return <SetupAdminPage />;
-  }
 
   async function handleAdminSignIn(e: React.FormEvent) {
     e.preventDefault();

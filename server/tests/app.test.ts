@@ -94,7 +94,11 @@ describe('StarproSMM Full Integration Suite', () => {
   let userApiKey = '';
   let userRefCode = '';
 
+  let prevInstallToken: string | undefined;
+
   before(async () => {
+    prevInstallToken = process.env.ADMIN_SETUP_TOKEN;
+    delete process.env.ADMIN_SETUP_TOKEN;
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'starprosmm-test-'));
     const rawDb = new DatabaseSync(':memory:');
     rawDb.exec('PRAGMA foreign_keys = ON;');
@@ -111,13 +115,15 @@ describe('StarproSMM Full Integration Suite', () => {
   });
 
   after(async () => {
+    if (prevInstallToken === undefined) delete process.env.ADMIN_SETUP_TOKEN;
+    else process.env.ADMIN_SETUP_TOKEN = prevInstallToken;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await db.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('bootstraps public config with StarproSMM branding and clean seed', async () => {
-    const res = await reqJson<{ site: { site_name: string; needs_admin_setup: boolean }; currencies: unknown[] }>(
+  it('bootstraps public config with StarproSMM branding without leaking admin setup state', async () => {
+    const res = await reqJson<{ site: Record<string, unknown>; currencies: unknown[] }>(
       baseUrl,
       null,
       'GET',
@@ -125,31 +131,225 @@ describe('StarproSMM Full Integration Suite', () => {
     );
     assert.equal(res.status, 200);
     assert.equal(res.data.site.site_name, 'StarproSMM');
-    assert.equal(res.data.site.needs_admin_setup, true);
+    assert.equal('needs_admin_setup' in res.data.site, false);
     assert.ok(res.data.currencies.length >= 4);
   });
 
-  it('creates initial superadmin once and blocks duplicate bootstrap', async () => {
-    const first = await reqJson<{ user: { role: string } }>(
+  it('enforces owner-only Super Admin install token, never promotes first registrant, and permanently locks after creation', async () => {
+    // 1. First user registering before any Super Admin exists must stay a regular user (even with role injection)
+    const firstVisitorJar = new CookieJar();
+    const firstSignup = await reqJson<{ user: { id: number; role: string } }>(
+      baseUrl,
+      firstVisitorJar,
+      'POST',
+      '/api/auth/signup',
+      {
+        username: 'firstvisitor',
+        email: 'firstvisitor@example.com',
+        password: 'VisitorPass!123',
+        role: 'superadmin',
+      }
+    );
+    assert.equal(firstSignup.status, 201);
+    assert.equal(firstSignup.data.user.role, 'user');
+
+    const visitorAdminCheck = await reqJson(baseUrl, firstVisitorJar, 'GET', '/api/admin/reports');
+    assert.equal(visitorAdminCheck.status, 403);
+
+    // 2. Legacy public /api/auth/setup-admin endpoint must be retired (404)
+    const legacySetup = await reqJson(baseUrl, new CookieJar(), 'POST', '/api/auth/setup-admin', {
+      username: 'legacyattacker',
+      email: 'legacy@example.com',
+      password: 'Password!1234',
+    });
+    assert.equal(legacySetup.status, 404);
+
+    // 3. Owner install routes must reject when ADMIN_SETUP_TOKEN is not configured
+    const unconfigured = await reqJson<{ disabled?: boolean }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/admin-install/verify',
+      { install_token: 'any-token-value-here-12345' }
+    );
+    assert.equal(unconfigured.status, 403);
+    assert.equal(unconfigured.data.disabled, true);
+
+    // Configure owner-only installation token on server
+    const validInstallToken = 'owner-install-secret-token-9f8e7d6c5b4a';
+    process.env.ADMIN_SETUP_TOKEN = validInstallToken;
+
+    // 4. Signed-in regular customers must be rejected even if they submit the valid token
+    const customerVerifyAttempt = await reqJson(
+      baseUrl,
+      firstVisitorJar,
+      'POST',
+      '/api/admin-install/verify',
+      { install_token: validInstallToken }
+    );
+    assert.equal(customerVerifyAttempt.status, 403);
+
+    const customerCompleteAttempt = await reqJson(
+      baseUrl,
+      firstVisitorJar,
+      'POST',
+      '/api/admin-install/complete',
+      {
+        install_token: validInstallToken,
+        username: 'hijacker',
+        email: 'hijack@example.com',
+        password: 'StrongPassword!123',
+      }
+    );
+    assert.equal(customerCompleteAttempt.status, 403);
+
+    // 5. Wrong token must be rejected
+    const badTokenVerify = await reqJson(baseUrl, null, 'POST', '/api/admin-install/verify', {
+      install_token: 'wrong-token-value-0000000000',
+    });
+    assert.equal(badTokenVerify.status, 403);
+
+    const badTokenComplete = await reqJson(
+      baseUrl,
+      new CookieJar(),
+      'POST',
+      '/api/admin-install/complete',
+      {
+        install_token: 'wrong-token-value-0000000000',
+        username: 'badadmin',
+        email: 'bad@example.com',
+        password: 'StrongPassword!123',
+      }
+    );
+    assert.equal(badTokenComplete.status, 403);
+
+    // 6. Valid token verifies cleanly
+    const goodVerify = await reqJson<{ verified: boolean }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/admin-install/verify',
+      { install_token: validInstallToken }
+    );
+    assert.equal(goodVerify.status, 200);
+    assert.equal(goodVerify.data.verified, true);
+
+    // 7. Complete initial Super Admin creation
+    const installed = await reqJson<{ user: { id: number; role: string } }>(
       baseUrl,
       adminJar,
       'POST',
-      '/api/auth/setup-admin',
+      '/api/admin-install/complete',
       {
+        install_token: validInstallToken,
         username: 'staradmin',
         email: 'admin@starprosmm.test',
         password: 'StrongPassword!123',
       }
     );
-    assert.equal(first.status, 201);
-    assert.equal(first.data.user.role, 'superadmin');
+    assert.equal(installed.status, 201);
+    assert.equal(installed.data.user.role, 'superadmin');
 
-    const second = await reqJson(baseUrl, new CookieJar(), 'POST', '/api/auth/setup-admin', {
-      username: 'attacker',
-      email: 'bad@example.com',
-      password: 'Password1234',
+    const lockSetting = await db.queryOne<{ value: string }>(
+      "SELECT value FROM settings WHERE key = 'superadmin_setup_locked'"
+    );
+    assert.equal(lockSetting?.value, '1');
+
+    // 8. Setup must now be permanently locked even with the exact same valid token
+    const lockedVerify = await reqJson<{ locked?: boolean }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/admin-install/verify',
+      { install_token: validInstallToken }
+    );
+    assert.equal(lockedVerify.status, 403);
+    assert.equal(lockedVerify.data.locked, true);
+
+    const lockedComplete = await reqJson<{ locked?: boolean }>(
+      baseUrl,
+      new CookieJar(),
+      'POST',
+      '/api/admin-install/complete',
+      {
+        install_token: validInstallToken,
+        username: 'secondadmin',
+        email: 'second@example.com',
+        password: 'StrongPassword!123',
+      }
+    );
+    assert.equal(lockedComplete.status, 403);
+    assert.equal(lockedComplete.data.locked, true);
+
+    // 9. Only existing Super Admin can create/authorize additional administrators
+    const staffCreate = await reqJson<{ id: number }>(baseUrl, adminJar, 'POST', '/api/admin/users', {
+      username: 'staffop',
+      email: 'staffop@starprosmm.test',
+      password: 'StaffPassword!123',
+      role: 'staff',
+      permissions: { users: true },
     });
-    assert.equal(second.status, 403);
+    assert.equal(staffCreate.status, 201);
+
+    const staffJar = new CookieJar();
+    const staffLogin = await reqJson<{ user: { role: string } }>(
+      baseUrl,
+      staffJar,
+      'POST',
+      '/api/auth/login',
+      {
+        identifier: 'staffop',
+        password: 'StaffPassword!123',
+      }
+    );
+    assert.equal(staffLogin.status, 200);
+    assert.equal(staffLogin.data.user.role, 'staff');
+
+    // Staff cannot create another staff or superadmin
+    const staffEscalationCreate = await reqJson(baseUrl, staffJar, 'POST', '/api/admin/users', {
+      username: 'rogueadmin',
+      email: 'rogue@example.com',
+      password: 'RoguePassword!123',
+      role: 'superadmin',
+    });
+    assert.equal(staffEscalationCreate.status, 403);
+
+    const staffCreateStaff = await reqJson(baseUrl, staffJar, 'POST', '/api/admin/users', {
+      username: 'roguestaff',
+      email: 'roguestaff@example.com',
+      password: 'RoguePassword!123',
+      role: 'staff',
+    });
+    assert.equal(staffCreateStaff.status, 403);
+
+    // Staff cannot promote an existing user to staff/superadmin or modify the superadmin
+    const staffPromoteUser = await reqJson(
+      baseUrl,
+      staffJar,
+      'PUT',
+      `/api/admin/users/${firstSignup.data.user.id}`,
+      { role: 'superadmin' }
+    );
+    assert.equal(staffPromoteUser.status, 403);
+
+    const staffEditSuperadmin = await reqJson(
+      baseUrl,
+      staffJar,
+      'PUT',
+      `/api/admin/users/${installed.data.user.id}`,
+      { status: 'suspended' }
+    );
+    assert.equal(staffEditSuperadmin.status, 403);
+
+    // Last active Super Admin cannot be demoted
+    const demoteLastSuperadmin = await reqJson(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/users/${installed.data.user.id}`,
+      { role: 'staff' }
+    );
+    assert.equal(demoteLastSuperadmin.status, 400);
   });
 
   it('registers users with referral tracking, enforces CSRF and RBAC', async () => {

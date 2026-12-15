@@ -49,7 +49,7 @@ function getCookieOptions(req: Request, httpOnly: boolean) {
   };
 }
 
-async function createSessionCookies(
+export async function createSessionCookies(
   req: Request,
   res: Response,
   userId: number
@@ -85,69 +85,6 @@ authRouter.get('/me', (req, res) => {
     user: req.user || null,
     csrfToken,
   });
-});
-
-const setupAdminSchema = z.object({
-  username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9_.-]+$/),
-  email: z.string().trim().email().max(180),
-  password: z.string().min(8).max(128),
-  first_name: z.string().trim().max(60).optional().default('Super'),
-  last_name: z.string().trim().max(60).optional().default('Admin'),
-});
-
-authRouter.post('/setup-admin', authLimiter, async (req, res) => {
-  const parsed = setupAdminSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid input.' });
-    return;
-  }
-
-  const countRow = await req.db.queryOne<{ c: number | string }>(
-    "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
-  );
-  if (Number(countRow?.c || 0) > 0) {
-    res.status(403).json({ error: 'Initial super admin has already been configured.' });
-    return;
-  }
-
-  const { username, email, password, first_name, last_name } = parsed.data;
-  const dup = await req.db.queryOne(
-    'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
-    [username, email]
-  );
-  if (dup) {
-    res.status(409).json({ error: 'Username or email is already taken.' });
-    return;
-  }
-
-  const ip = getClientIp(req);
-  const now = nowSqlStr();
-  const userId = await req.db.transaction(async (tx) => {
-    const resInsert = await tx.execute(
-      `INSERT INTO users (
-        username, email, password_hash, first_name, last_name, role, permissions_json,
-        status, balance, api_key, currency_code, referral_code, email_verified, last_login_at, last_login_ip
-      ) VALUES (?, ?, ?, ?, ?, 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1, ?, ?)`,
-      [
-        username,
-        email,
-        hashPassword(password),
-        first_name,
-        last_name,
-        generateApiKey(),
-        generateReferralCode(username),
-        now,
-        ip,
-      ]
-    );
-    const id = resInsert.lastInsertRowid;
-    await logGuard(tx, id, 'superadmin_created', 'info', 'Initial superadmin account bootstrapped', ip);
-    return id;
-  });
-
-  const row = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [userId]))!;
-  const csrfToken = await createSessionCookies(req, res, userId);
-  res.status(201).json({ user: toSafeUser(row), csrfToken });
 });
 
 const signupSchema = z.object({

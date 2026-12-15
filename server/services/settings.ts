@@ -19,10 +19,6 @@ export async function setSetting(db: DbClient, key: string, value: string): Prom
 
 export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfig> {
   const s = await getSettingsMap(db);
-  const adminRow = await db.queryOne<{ c: number | string }>(
-    "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
-  );
-  const adminCount = Number(adminRow?.c || 0);
   return {
     site_name: s.site_name || 'StarproSMM',
     site_title: s.site_title || 'StarproSMM',
@@ -53,7 +49,6 @@ export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfi
     recaptcha_enabled: s.recaptcha_enabled === '1',
     recaptcha_site_key: s.recaptcha_site_key || '',
     neon_auth_url: process.env.NEON_AUTH_BASE_URL || '',
-    needs_admin_setup: adminCount === 0,
   };
 }
 

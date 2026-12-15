@@ -2,6 +2,7 @@ import { getDbClient, closeDbClient } from '../db/client.js';
 import { runMigrations } from '../db/migrations.js';
 import { seedDatabase } from '../db/seed.js';
 import { generateApiKey, generateReferralCode, hashPassword } from '../utils/crypto.js';
+import { markInitialSetupLocked } from '../services/adminInstall.js';
 
 async function main() {
   const args = process.argv.slice(2);
@@ -42,6 +43,7 @@ async function main() {
     console.log(`Created superadmin user "${username}" (${email}).`);
   }
 
+  await markInitialSetupLocked(db);
   await closeDbClient();
 }
 

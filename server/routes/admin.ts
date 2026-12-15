@@ -138,8 +138,18 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
     return;
   }
   const d = parsed.data;
-  if (d.role === 'superadmin' && actor.role !== 'superadmin') {
-    res.status(403).json({ error: 'Only a superadmin can create another superadmin.' });
+  if (d.role !== 'user' && actor.role !== 'superadmin') {
+    await logGuard(
+      req.db,
+      actor.id,
+      'privilege_escalation_blocked',
+      'warning',
+      `Non-superadmin "${actor.username}" attempted to create ${d.role} account "${d.username}"`,
+      getClientIp(req)
+    );
+    res.status(403).json({
+      error: 'Only an existing Super Admin can create Staff or Super Admin accounts.',
+    });
     return;
   }
 
@@ -218,9 +228,36 @@ adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
   }
 
   const d = parsed.data;
-  if ((d.role === 'superadmin' || target.role === 'superadmin') && actor.role !== 'superadmin') {
-    res.status(403).json({ error: 'Only superadmin can modify superadmin roles.' });
+  const touchesAdminAccount = target.role === 'superadmin' || target.role === 'staff';
+  const assignsAdminPrivileges =
+    (d.role !== undefined && d.role !== 'user') || d.permissions !== undefined;
+
+  if ((touchesAdminAccount || assignsAdminPrivileges) && actor.role !== 'superadmin') {
+    await logGuard(
+      req.db,
+      actor.id,
+      'privilege_escalation_blocked',
+      'warning',
+      `Non-superadmin "${actor.username}" attempted to modify admin role/permissions for user #${targetId}`,
+      getClientIp(req)
+    );
+    res.status(403).json({
+      error: 'Only an existing Super Admin can authorize or modify administrator accounts.',
+    });
     return;
+  }
+
+  if (
+    target.role === 'superadmin' &&
+    ((d.role && d.role !== 'superadmin') || d.status === 'suspended')
+  ) {
+    const activeAdmins = await req.db.queryOne<{ c: number | string }>(
+      "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin' AND status = 'active'"
+    );
+    if (Number(activeAdmins?.c || 0) <= 1) {
+      res.status(400).json({ error: 'Cannot demote or suspend the last active Super Admin.' });
+      return;
+    }
   }
 
   if (d.new_password) {

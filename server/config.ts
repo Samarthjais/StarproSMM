@@ -51,5 +51,20 @@ export const config = {
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     ''
   ).trim(),
-  supabaseServiceRoleKey: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+  supabaseSecretKey: (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim(),
+  supabaseServiceRoleKey: (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim(),
+  supabaseJwksUrl: (
+    process.env.SUPABASE_JWKS_URL ||
+    ((process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim()
+      ? `${(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json`
+      : '')
+  ).trim(),
 };

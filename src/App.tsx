@@ -3,7 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider, useApp } from '@/context/AppContext';
 import { Layout } from '@/components/Layout';
 import { LandingLoginPage } from '@/pages/LandingLoginPage';
-import { AdminLoginPage, ResetPasswordPage, SetupAdminPage, SignupPage } from '@/pages/AuthPages';
+import { AdminLoginPage, OwnerInstallPage, ResetPasswordPage, SignupPage } from '@/pages/AuthPages';
 import { NeonAuthPage } from '@/pages/NeonAuthPage';
 import {
   ApiDocsPage,
@@ -167,7 +167,8 @@ function StorefrontRoutes() {
 function AppRoutes() {
   return (
     <Routes>
-      <Route path="/setup-admin" element={<SetupAdminPage />} />
+      <Route path="/setup-admin" element={<Navigate to="/admin" replace />} />
+      <Route path="/admin/install" element={<OwnerInstallPage />} />
       <Route
         path="/admin/*"
         element={

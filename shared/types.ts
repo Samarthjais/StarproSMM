@@ -57,7 +57,6 @@ export interface PublicSiteConfig {
   recaptcha_enabled: boolean;
   recaptcha_site_key: string;
   neon_auth_url: string;
-  needs_admin_setup: boolean;
 }
 
 export interface CurrencyItem {

@@ -13,6 +13,7 @@ import { publicRouter } from './routes/public.js';
 import { panelRouter } from './routes/panel.js';
 import { smmApiV2Router } from './routes/smmApiV2.js';
 import { adminRouter } from './routes/admin.js';
+import { adminInstallRouter } from './routes/adminInstall.js';
 import { wrapAsyncRouter } from './utils/asyncRouter.js';
 
 export interface CreateAppOptions {
@@ -120,6 +121,7 @@ export function createApp(db: DbClient, options: CreateAppOptions = {}): express
   app.use('/api/public', wrapAsyncRouter(publicRouter));
   app.use('/api/panel', wrapAsyncRouter(panelRouter));
   app.use('/api/v2', wrapAsyncRouter(smmApiV2Router));
+  app.use('/api/admin-install', wrapAsyncRouter(adminInstallRouter));
   app.use('/api/admin', wrapAsyncRouter(adminRouter));
 
   app.use('/api', (_req, res) => {
