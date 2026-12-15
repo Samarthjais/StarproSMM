@@ -3,7 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider, useApp } from '@/context/AppContext';
 import { Layout } from '@/components/Layout';
 import { LandingLoginPage } from '@/pages/LandingLoginPage';
-import { ResetPasswordPage, SetupAdminPage, SignupPage } from '@/pages/AuthPages';
+import { AdminLoginPage, ResetPasswordPage, SetupAdminPage, SignupPage } from '@/pages/AuthPages';
 import { NeonAuthPage } from '@/pages/NeonAuthPage';
 import {
   ApiDocsPage,
@@ -34,9 +34,8 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useApp();
   if (loading) return <div className="py-12 text-center text-slate-400">Loading...</div>;
-  if (!user) return <Navigate to="/login" replace />;
-  if (user.role !== 'superadmin' && user.role !== 'staff') {
-    return <Navigate to="/new-order" replace />;
+  if (!user || (user.role !== 'superadmin' && user.role !== 'staff')) {
+    return <AdminLoginPage />;
   }
   return <>{children}</>;
 }

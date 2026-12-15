@@ -188,19 +188,32 @@ async function seedWithClient(db: DbClient): Promise<void> {
     ]);
   }
 
-  const adminRow = await db.queryOne<{ c: number | string }>(
-    "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
-  );
-  const envEmail = process.env.ADMIN_EMAIL?.trim();
+  const envUser = process.env.ADMIN_USERNAME?.trim();
   const envPass = process.env.ADMIN_PASSWORD?.trim();
-  const envUser = process.env.ADMIN_USERNAME?.trim() || 'superadmin';
-  if (Number(adminRow?.c || 0) === 0 && envEmail && envPass && envPass.length >= 8 && config.nodeEnv !== 'test') {
-    await db.execute(
-      `INSERT INTO users (
-        username, email, password_hash, first_name, last_name, role, permissions_json,
-        status, balance, api_key, currency_code, referral_code, email_verified
-      ) VALUES (?, ?, ?, 'Super', 'Admin', 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1)`,
-      [envUser, envEmail, hashPassword(envPass), generateApiKey(), generateReferralCode(envUser)]
+  const envEmail = process.env.ADMIN_EMAIL?.trim() || (envUser ? `${envUser}@starprosmm.live` : '');
+  if (envUser && envPass && envPass.length >= 8 && config.nodeEnv !== 'test') {
+    const existing = await db.queryOne<{ id: number }>(
+      'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
+      [envUser, envEmail]
     );
+    if (!existing) {
+      await db.execute(
+        `INSERT INTO users (
+          username, email, password_hash, first_name, last_name, role, permissions_json,
+          status, balance, api_key, currency_code, referral_code, email_verified
+        ) VALUES (?, ?, ?, 'Super', 'Admin', 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1)`,
+        [envUser, envEmail, hashPassword(envPass), generateApiKey(), generateReferralCode(envUser)]
+      );
+    } else {
+      await db.execute(
+        `UPDATE users
+         SET role = 'superadmin',
+             permissions_json = '{"all":true}',
+             status = 'active',
+             password_hash = ?
+         WHERE id = ?`,
+        [hashPassword(envPass), existing.id]
+      );
+    }
   }
 }

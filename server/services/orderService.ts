@@ -238,51 +238,309 @@ export async function placeOrder(
 
   let finalStatus = 'pending';
   if (service.provider_id && service.provider_service_id) {
-    const provider = await db.queryOne<{
-      id: number;
-      api_url: string;
-      api_key_enc: string;
-      status: string;
-    }>("SELECT id, api_url, api_key_enc, status FROM providers WHERE id = ? AND status = 'active'", [
-      service.provider_id,
-    ]);
-
-    if (provider) {
-      const apiKey = decryptSecret(provider.api_key_enc);
-      if (apiKey) {
-        try {
-          const resp = await callSmmProvider(provider.api_url, apiKey, {
-            action: 'add',
-            service: service.provider_service_id,
-            link,
-            quantity: isDrip ? Math.floor(effectiveQty / Math.max(1, dripRuns)) : effectiveQty,
-            runs: isDrip ? dripRuns : undefined,
-            interval: isDrip ? dripInterval : undefined,
-            comments: commentsText || undefined,
-          });
-          if (resp.order) {
-            finalStatus = 'processing';
-            await db.execute(
-              "UPDATE orders SET provider_order_id = ?, status = 'processing', updated_at = ? WHERE id = ?",
-              [String(resp.order), nowSqlStr(), orderId]
-            );
-          } else if (resp.error) {
-            await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
-              String(resp.error),
-              nowSqlStr(),
-              orderId,
-            ]);
-          }
-        } catch (err) {
-          await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
-            err instanceof Error ? err.message : 'Provider request failed',
-            nowSqlStr(),
-            orderId,
-          ]);
-        }
-      }
+    const dispatch = await dispatchOrderToProvider(db, orderId);
+    if (dispatch.ok) {
+      finalStatus = 'processing';
     }
   }
 
   return { orderId, charge, status: finalStatus };
+}
+
+export async function dispatchOrderToProvider(
+  db: DbClient,
+  orderId: number
+): Promise<{ ok: boolean; providerOrderId?: string; error?: string }> {
+  const order = await db.queryOne<{
+    id: number;
+    service_id: number;
+    provider_id: number | null;
+    provider_order_id: string | null;
+    link: string;
+    quantity: number;
+    package_type: string;
+    comments: string;
+    is_dripfeed: number;
+    dripfeed_runs: number;
+    dripfeed_interval: number;
+    is_subscription: number;
+    sub_username: string;
+    sub_posts: number;
+    sub_min: number;
+    sub_max: number;
+    sub_delay: number;
+    sub_expiry: string | null;
+  }>('SELECT * FROM orders WHERE id = ?', [orderId]);
+
+  if (!order) {
+    return { ok: false, error: 'Order not found.' };
+  }
+  if (order.provider_order_id) {
+    return { ok: true, providerOrderId: order.provider_order_id };
+  }
+
+  const service = await db.queryOne<{
+    provider_id: number | null;
+    provider_service_id: string | null;
+  }>('SELECT provider_id, provider_service_id FROM services WHERE id = ?', [order.service_id]);
+
+  const targetProviderId = order.provider_id || service?.provider_id || null;
+  const remoteServiceId = service?.provider_service_id || null;
+
+  if (!targetProviderId || !remoteServiceId) {
+    return { ok: false, error: 'Service is not linked to an external provider service.' };
+  }
+
+  const provider = await db.queryOne<{
+    id: number;
+    api_url: string;
+    api_key_enc: string;
+    status: string;
+  }>("SELECT id, api_url, api_key_enc, status FROM providers WHERE id = ? AND status = 'active'", [
+    targetProviderId,
+  ]);
+
+  if (!provider) {
+    const msg = 'Linked provider is inactive or not found.';
+    await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
+      msg,
+      nowSqlStr(),
+      orderId,
+    ]);
+    return { ok: false, error: msg };
+  }
+
+  const apiKey = decryptSecret(provider.api_key_enc);
+  if (!apiKey) {
+    const msg = 'Provider API key could not be decrypted. Please re-save the provider API key.';
+    await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
+      msg,
+      nowSqlStr(),
+      orderId,
+    ]);
+    return { ok: false, error: msg };
+  }
+
+  try {
+    const params: Record<string, string | number | undefined> = {
+      action: 'add',
+      service: remoteServiceId,
+      link: order.link,
+    };
+
+    if (order.is_subscription) {
+      params.username = order.sub_username || order.link;
+      params.min = order.sub_min;
+      params.max = order.sub_max;
+      params.posts = order.sub_posts;
+      params.delay = order.sub_delay;
+      if (order.sub_expiry) params.expiry = order.sub_expiry;
+    } else if (order.package_type === 'custom_comments') {
+      params.comments = order.comments;
+    } else if (order.package_type === 'package') {
+      params.quantity = 1;
+    } else if (order.is_dripfeed) {
+      params.quantity = Math.max(1, Math.floor(order.quantity / Math.max(1, order.dripfeed_runs)));
+      params.runs = order.dripfeed_runs;
+      params.interval = order.dripfeed_interval;
+    } else {
+      params.quantity = order.quantity;
+    }
+
+    const resp = await callSmmProvider(provider.api_url, apiKey, params);
+    if (resp.order !== undefined && resp.order !== null && String(resp.order).trim() !== '') {
+      const providerOrderId = String(resp.order).trim();
+      await db.execute(
+        "UPDATE orders SET provider_id = ?, provider_order_id = ?, status = 'processing', error_message = '', updated_at = ? WHERE id = ?",
+        [provider.id, providerOrderId, nowSqlStr(), orderId]
+      );
+      return { ok: true, providerOrderId };
+    }
+
+    const errMsg = resp.error ? String(resp.error) : 'Provider did not return an order ID.';
+    await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
+      errMsg,
+      nowSqlStr(),
+      orderId,
+    ]);
+    return { ok: false, error: errMsg };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Provider request failed.';
+    await db.execute('UPDATE orders SET error_message = ?, updated_at = ? WHERE id = ?', [
+      errMsg,
+      nowSqlStr(),
+      orderId,
+    ]);
+    return { ok: false, error: errMsg };
+  }
+}
+
+export async function syncProviderOrders(
+  db: DbClient,
+  options: { providerId?: number; orderId?: number } = {}
+): Promise<{ checked: number; updated: number; refunded: number; errors: string[] }> {
+  const { fetchProviderOrderStatuses, normalizeProviderStatus } = await import('./providerClient.js');
+
+  let sql = `
+    SELECT id, user_id, provider_id, provider_order_id, status, charge, quantity, start_count, remains
+    FROM orders
+    WHERE provider_id IS NOT NULL
+      AND provider_order_id IS NOT NULL
+      AND provider_order_id != ''
+  `;
+  const params: (number | string)[] = [];
+
+  if (options.orderId) {
+    sql += ' AND id = ?';
+    params.push(options.orderId);
+  } else {
+    sql += " AND status IN ('pending', 'processing', 'in_progress')";
+  }
+
+  if (options.providerId) {
+    sql += ' AND provider_id = ?';
+    params.push(options.providerId);
+  }
+
+  sql += ' ORDER BY id DESC LIMIT 200';
+
+  const orders = await db.query<{
+    id: number;
+    user_id: number;
+    provider_id: number;
+    provider_order_id: string;
+    status: string;
+    charge: number;
+    quantity: number;
+    start_count: number;
+    remains: number;
+  }>(sql, params);
+
+  if (orders.length === 0) {
+    return { checked: 0, updated: 0, refunded: 0, errors: [] };
+  }
+
+  const byProvider = new Map<number, typeof orders>();
+  for (const o of orders) {
+    const list = byProvider.get(o.provider_id) || [];
+    list.push(o);
+    byProvider.set(o.provider_id, list);
+  }
+
+  let checked = 0;
+  let updated = 0;
+  let refunded = 0;
+  const errors: string[] = [];
+
+  for (const [providerId, group] of byProvider.entries()) {
+    const provider = await db.queryOne<{
+      id: number;
+      name: string;
+      api_url: string;
+      api_key_enc: string;
+      status: string;
+    }>('SELECT id, name, api_url, api_key_enc, status FROM providers WHERE id = ?', [providerId]);
+
+    if (!provider || provider.status !== 'active') continue;
+    const apiKey = decryptSecret(provider.api_key_enc);
+    if (!apiKey) {
+      errors.push(`${provider.name}: API key missing or unreadable.`);
+      continue;
+    }
+
+    try {
+      const statusMap = await fetchProviderOrderStatuses(
+        provider.api_url,
+        apiKey,
+        group.map((o) => o.provider_order_id)
+      );
+
+      for (const o of group) {
+        checked++;
+        const remote = statusMap[o.provider_order_id];
+        if (!remote) continue;
+        if (remote.error) {
+          errors.push(`Order #${o.id}: ${remote.error}`);
+          continue;
+        }
+
+        const nextStatus = normalizeProviderStatus(remote.status) || o.status;
+        const nextStart =
+          remote.start_count !== undefined && Number.isFinite(remote.start_count)
+            ? Math.max(0, Math.floor(remote.start_count))
+            : o.start_count;
+        const nextRemains =
+          remote.remains !== undefined && Number.isFinite(remote.remains)
+            ? Math.max(0, Math.floor(remote.remains))
+            : nextStatus === 'completed'
+            ? 0
+            : o.remains;
+
+        const changed =
+          nextStatus !== o.status || nextStart !== o.start_count || nextRemains !== o.remains;
+
+        if (!changed) continue;
+
+        await db.transaction(async (tx) => {
+          const fresh = await tx.queryOne<{
+            status: string;
+            charge: number;
+            quantity: number;
+            user_id: number;
+          }>('SELECT status, charge, quantity, user_id FROM orders WHERE id = ?', [o.id]);
+          if (!fresh) return;
+
+          const wasRefunded = fresh.status === 'canceled' || fresh.status === 'refunded';
+          const willRefundFull = nextStatus === 'canceled' || nextStatus === 'refunded';
+
+          if (!wasRefunded && willRefundFull) {
+            const u = await tx.queryOne<{ balance: number; spent: number }>(
+              'SELECT balance, spent FROM users WHERE id = ?',
+              [fresh.user_id]
+            );
+            if (u) {
+              await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
+                Number((Number(u.balance) + Number(fresh.charge)).toFixed(4)),
+                Math.max(0, Number((Number(u.spent) - Number(fresh.charge)).toFixed(4))),
+                fresh.user_id,
+              ]);
+              refunded++;
+            }
+          } else if (
+            nextStatus === 'partial' &&
+            fresh.status !== 'partial' &&
+            !wasRefunded &&
+            nextRemains > 0 &&
+            nextRemains < fresh.quantity
+          ) {
+            const refundAmt = Number(((nextRemains / fresh.quantity) * Number(fresh.charge)).toFixed(4));
+            if (refundAmt > 0) {
+              const u = await tx.queryOne<{ balance: number; spent: number }>(
+                'SELECT balance, spent FROM users WHERE id = ?',
+                [fresh.user_id]
+              );
+              if (u) {
+                await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
+                  Number((Number(u.balance) + refundAmt).toFixed(4)),
+                  Math.max(0, Number((Number(u.spent) - refundAmt).toFixed(4))),
+                  fresh.user_id,
+                ]);
+                refunded++;
+              }
+            }
+          }
+
+          await tx.execute(
+            "UPDATE orders SET status = ?, start_count = ?, remains = ?, error_message = '', updated_at = ? WHERE id = ?",
+            [nextStatus, nextStart, nextRemains, nowSqlStr(), o.id]
+          );
+          updated++;
+        });
+      }
+    } catch (err) {
+      errors.push(`${provider.name}: ${err instanceof Error ? err.message : 'Order sync failed'}`);
+    }
+  }
+
+  return { checked, updated, refunded, errors };
 }

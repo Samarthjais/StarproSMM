@@ -39,7 +39,10 @@ function isAllowedOrigin(origin: string): boolean {
     if (
       host === 'localhost' ||
       host === '127.0.0.1' ||
+      host === 'starprosmm.live' ||
+      host === 'www.starprosmm.live' ||
       host.endsWith('.vercel.app') ||
+      host.endsWith('.onrender.com') ||
       host.endsWith('.run.app')
     ) {
       return true;

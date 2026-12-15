@@ -19,7 +19,13 @@ import { createSqliteBackup } from '../db/client.js';
 import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
 import { logActivity, logGuard } from '../services/audit.js';
 import { getSettingsMap, setSetting } from '../services/settings.js';
-import { callSmmProvider } from '../services/providerClient.js';
+import {
+  assertSafeProviderUrl,
+  callSmmProvider,
+  fetchProviderServices,
+  normalizeProviderPackageType,
+} from '../services/providerClient.js';
+import { dispatchOrderToProvider, syncProviderOrders } from '../services/orderService.js';
 import { sendMail } from '../services/mail.js';
 import { config } from '../config.js';
 import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
@@ -504,7 +510,10 @@ adminRouter.delete('/services/:id', requirePermission('services'), async (req, r
 // 4. External Providers
 adminRouter.get('/providers', requirePermission('providers'), async (req, res) => {
   const providers = await req.db.query(
-    'SELECT id, name, api_url, balance, currency, status, last_sync_at, created_at FROM providers ORDER BY id DESC'
+    `SELECT p.id, p.name, p.api_url, p.balance, p.currency, p.status, p.last_sync_at, p.created_at,
+            (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id) as service_count
+     FROM providers p
+     ORDER BY p.id DESC`
   );
   res.json({ providers });
 });
@@ -517,11 +526,86 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
     res.status(400).json({ error: 'Provider name, API URL, and API key are required.' });
     return;
   }
+  try {
+    assertSafeProviderUrl(apiUrl);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid provider URL.' });
+    return;
+  }
+
+  let balance = 0;
+  let currency = 'USD';
+  let lastSyncAt: string | null = null;
+  let connectionNote = '';
+  try {
+    const check = await callSmmProvider(apiUrl, apiKey, { action: 'balance' });
+    if (check.balance !== undefined && Number.isFinite(Number(check.balance))) {
+      balance = Number(check.balance);
+      currency = String(check.currency || 'USD').slice(0, 12);
+      lastSyncAt = nowSqlStr();
+    } else if (check.error) {
+      connectionNote = String(check.error);
+    }
+  } catch (err) {
+    connectionNote = err instanceof Error ? err.message : 'Initial balance check failed.';
+  }
+
   const ins = await req.db.execute(
-    "INSERT INTO providers (name, api_url, api_key_enc, status) VALUES (?, ?, ?, 'active')",
-    [name, apiUrl, encryptSecret(apiKey)]
+    "INSERT INTO providers (name, api_url, api_key_enc, balance, currency, status, last_sync_at) VALUES (?, ?, ?, ?, ?, 'active', ?)",
+    [name, apiUrl, encryptSecret(apiKey), balance, currency, lastSyncAt]
   );
-  res.status(201).json({ id: ins.lastInsertRowid });
+  await logActivity(req.db, req.user!.id, 'provider_created', `Provider #${ins.lastInsertRowid}: ${name}`, getClientIp(req));
+  res.status(201).json({
+    id: ins.lastInsertRowid,
+    balance,
+    currency,
+    warning: connectionNote || undefined,
+  });
+});
+
+adminRouter.put('/providers/:id', requirePermission('providers'), async (req, res) => {
+  const id = Number(req.params.id);
+  const existing = await req.db.queryOne<{ id: number; name: string; api_url: string; status: string }>(
+    'SELECT id, name, api_url, status FROM providers WHERE id = ?',
+    [id]
+  );
+  if (!existing) {
+    res.status(404).json({ error: 'Provider not found.' });
+    return;
+  }
+
+  const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
+  const apiUrl = req.body?.api_url !== undefined ? String(req.body.api_url).trim() : existing.api_url;
+  const apiKey = req.body?.api_key !== undefined ? String(req.body.api_key).trim() : '';
+  const status =
+    req.body?.status === 'active' || req.body?.status === 'inactive'
+      ? req.body.status
+      : existing.status;
+
+  if (!name || !apiUrl) {
+    res.status(400).json({ error: 'Provider name and API URL are required.' });
+    return;
+  }
+  try {
+    assertSafeProviderUrl(apiUrl);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid provider URL.' });
+    return;
+  }
+
+  if (apiKey) {
+    await req.db.execute(
+      'UPDATE providers SET name = ?, api_url = ?, api_key_enc = ?, status = ? WHERE id = ?',
+      [name, apiUrl, encryptSecret(apiKey), status, id]
+    );
+  } else {
+    await req.db.execute(
+      'UPDATE providers SET name = ?, api_url = ?, status = ? WHERE id = ?',
+      [name, apiUrl, status, id]
+    );
+  }
+  await logActivity(req.db, req.user!.id, 'provider_updated', `Updated provider #${id} (${name})`, getClientIp(req));
+  res.json({ ok: true });
 });
 
 adminRouter.delete('/providers/:id', requirePermission('providers'), async (req, res) => {
@@ -538,12 +622,21 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
     res.status(404).json({ error: 'Provider not found.' });
     return;
   }
+  const apiKey = decryptSecret(p.api_key_enc);
+  if (!apiKey) {
+    res.status(400).json({ error: 'Provider API key could not be decrypted. Edit this provider and re-enter the API key.' });
+    return;
+  }
   try {
-    const data = await callSmmProvider(p.api_url, decryptSecret(p.api_key_enc), { action: 'balance' });
-    if (data.balance !== undefined) {
+    const data = await callSmmProvider(p.api_url, apiKey, { action: 'balance' });
+    if (data.error) {
+      res.status(502).json({ error: String(data.error) });
+      return;
+    }
+    if (data.balance !== undefined && Number.isFinite(Number(data.balance))) {
       await req.db.execute(
         'UPDATE providers SET balance = ?, currency = ?, last_sync_at = ? WHERE id = ?',
-        [Number(data.balance), String(data.currency || 'USD'), nowSqlStr(), p.id]
+        [Number(data.balance), String(data.currency || 'USD').slice(0, 12), nowSqlStr(), p.id]
       );
     }
     res.json(data);
@@ -553,23 +646,315 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
 });
 
 adminRouter.get('/providers/:id/remote-services', requirePermission('providers'), async (req, res) => {
+  const providerId = Number(req.params.id);
   const p = await req.db.queryOne<{ id: number; api_url: string; api_key_enc: string }>(
     'SELECT id, api_url, api_key_enc FROM providers WHERE id = ?',
-    [Number(req.params.id)]
+    [providerId]
   );
   if (!p) {
     res.status(404).json({ error: 'Provider not found.' });
     return;
   }
+  const apiKey = decryptSecret(p.api_key_enc);
+  if (!apiKey) {
+    res.status(400).json({ error: 'Provider API key could not be decrypted. Edit this provider and re-enter the API key.' });
+    return;
+  }
   try {
-    const data = await callSmmProvider(p.api_url, decryptSecret(p.api_key_enc), { action: 'services' });
-    res.json({ services: Array.isArray(data) ? data : [] });
+    const services = await fetchProviderServices(p.api_url, apiKey);
+    const existingRows = await req.db.query<{ provider_service_id: string }>(
+      'SELECT provider_service_id FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+      [providerId]
+    );
+    const importedIds = existingRows.map((r) => String(r.provider_service_id));
+    res.json({ services, imported_ids: importedIds });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch remote services.' });
   }
 });
 
+const importServicesSchema = z.object({
+  markup_pct: z.coerce.number().min(0).max(5000).optional().default(25),
+  target_category_id: z.union([z.literal('auto'), z.coerce.number().int().positive()]).optional().default('auto'),
+  sync_price: z.boolean().optional().default(true),
+  update_existing: z.boolean().optional().default(false),
+  services: z
+    .array(
+      z.object({
+        service: z.union([z.string(), z.number()]),
+        name: z.string().min(1).max(200),
+        category: z.string().max(120).optional().default('Uncategorized'),
+        type: z.string().optional().default('default'),
+        rate: z.coerce.number().min(0),
+        min: z.coerce.number().int().min(1).default(10),
+        max: z.coerce.number().int().min(1).default(10000),
+        dripfeed: z.boolean().optional().default(false),
+        refill: z.boolean().optional().default(false),
+        cancel: z.boolean().optional().default(false),
+        description: z.string().max(2000).optional().default(''),
+      })
+    )
+    .min(1)
+    .max(2000),
+});
+
+adminRouter.post('/providers/:id/import-services', requirePermission('providers'), async (req, res) => {
+  const providerId = Number(req.params.id);
+  const p = await req.db.queryOne<{ id: number; name: string }>(
+    'SELECT id, name FROM providers WHERE id = ?',
+    [providerId]
+  );
+  if (!p) {
+    res.status(404).json({ error: 'Provider not found.' });
+    return;
+  }
+
+  const parsed = importServicesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid import payload.' });
+    return;
+  }
+
+  const { markup_pct, target_category_id, sync_price, update_existing, services } = parsed.data;
+  const result = await req.db.transaction(async (tx) => {
+    const existingCats = await tx.query<{ id: number; name: string }>('SELECT id, name FROM categories');
+    const catByLowerName = new Map<string, number>();
+    for (const c of existingCats) {
+      catByLowerName.set(c.name.trim().toLowerCase(), Number(c.id));
+    }
+
+    const existingSvcs = await tx.query<{ id: number; provider_service_id: string }>(
+      'SELECT id, provider_service_id FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+      [providerId]
+    );
+    const svcByRemoteId = new Map<string, number>();
+    for (const s of existingSvcs) {
+      svcByRemoteId.set(String(s.provider_service_id), Number(s.id));
+    }
+
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    let categoriesCreated = 0;
+
+    for (const item of services) {
+      const remoteId = String(item.service).trim();
+      if (!remoteId) continue;
+
+      let categoryId: number;
+      if (target_category_id === 'auto') {
+        const catName = (item.category || 'Uncategorized').trim().slice(0, 120) || 'Uncategorized';
+        const key = catName.toLowerCase();
+        const foundId = catByLowerName.get(key);
+        if (foundId) {
+          categoryId = foundId;
+        } else {
+          const insCat = await tx.execute(
+            'INSERT INTO categories (name, icon, sort_order, is_active, is_secret) VALUES (?, ?, ?, 1, 0)',
+            [catName, 'sparkles', catByLowerName.size + 1]
+          );
+          categoryId = insCat.lastInsertRowid;
+          catByLowerName.set(key, categoryId);
+          categoriesCreated++;
+        }
+      } else {
+        categoryId = target_category_id;
+      }
+
+      const providerRate = Number(Number(item.rate).toFixed(4));
+      const retailRate = Number((providerRate * (1 + markup_pct / 100)).toFixed(4));
+      const minQty = Math.max(1, Math.floor(item.min));
+      const maxQty = Math.max(minQty, Math.floor(item.max));
+      const pkgType = normalizeProviderPackageType(item.type);
+
+      const existingId = svcByRemoteId.get(remoteId);
+      if (existingId) {
+        if (!update_existing) {
+          skipped++;
+          continue;
+        }
+        await tx.execute(
+          `UPDATE services SET
+             category_id = ?, name = ?, description = ?, package_type = ?,
+             rate_per_1000 = ?, provider_rate = ?, min_qty = ?, max_qty = ?,
+             dripfeed_enabled = ?, refill_enabled = ?, cancel_enabled = ?,
+             sync_price = ?, markup_pct = ?, is_active = 1
+           WHERE id = ?`,
+          [
+            categoryId,
+            item.name.trim(),
+            item.description || '',
+            pkgType,
+            retailRate,
+            providerRate,
+            minQty,
+            maxQty,
+            item.dripfeed ? 1 : 0,
+            item.refill ? 1 : 0,
+            item.cancel ? 1 : 0,
+            sync_price ? 1 : 0,
+            markup_pct,
+            existingId,
+          ]
+        );
+        updated++;
+      } else {
+        const insSvc = await tx.execute(
+          `INSERT INTO services (
+            category_id, provider_id, provider_service_id, name, description, package_type,
+            rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
+            cancel_enabled, speed_badge, is_featured, sort_order, is_active, sync_price, markup_pct
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, ?, ?)`,
+          [
+            categoryId,
+            providerId,
+            remoteId,
+            item.name.trim(),
+            item.description || '',
+            pkgType,
+            retailRate,
+            providerRate,
+            minQty,
+            maxQty,
+            item.dripfeed ? 1 : 0,
+            item.refill ? 1 : 0,
+            item.cancel ? 1 : 0,
+            sync_price ? 1 : 0,
+            markup_pct,
+          ]
+        );
+        svcByRemoteId.set(remoteId, insSvc.lastInsertRowid);
+        imported++;
+      }
+    }
+
+    await tx.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
+    await logActivity(
+      tx,
+      req.user!.id,
+      'provider_services_imported',
+      `Provider #${providerId} (${p.name}): imported ${imported}, updated ${updated}, skipped ${skipped}`,
+      getClientIp(req)
+    );
+
+    return { imported, updated, skipped, categories_created: categoriesCreated };
+  });
+
+  res.status(201).json(result);
+});
+
+adminRouter.post('/providers/:id/sync-services', requirePermission('providers'), async (req, res) => {
+  const providerId = Number(req.params.id);
+  const p = await req.db.queryOne<{ id: number; name: string; api_url: string; api_key_enc: string }>(
+    'SELECT id, name, api_url, api_key_enc FROM providers WHERE id = ?',
+    [providerId]
+  );
+  if (!p) {
+    res.status(404).json({ error: 'Provider not found.' });
+    return;
+  }
+  const apiKey = decryptSecret(p.api_key_enc);
+  if (!apiKey) {
+    res.status(400).json({ error: 'Provider API key could not be decrypted. Re-save the API key.' });
+    return;
+  }
+
+  const overrideMarkup =
+    req.body?.markup_pct !== undefined && req.body?.markup_pct !== ''
+      ? Math.max(0, Number(req.body.markup_pct))
+      : null;
+
+  try {
+    const remoteList = await fetchProviderServices(p.api_url, apiKey);
+    const remoteMap = new Map(remoteList.map((s) => [s.service, s]));
+
+    const localServices = await req.db.query<{
+      id: number;
+      provider_service_id: string;
+      sync_price: number;
+      markup_pct: number;
+      rate_per_1000: number;
+    }>(
+      'SELECT id, provider_service_id, sync_price, markup_pct, rate_per_1000 FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+      [providerId]
+    );
+
+    let updated = 0;
+    let missingRemote = 0;
+    await req.db.transaction(async (tx) => {
+      for (const local of localServices) {
+        const remote = remoteMap.get(String(local.provider_service_id));
+        if (!remote) {
+          missingRemote++;
+          continue;
+        }
+        const effectiveMarkup = overrideMarkup !== null ? overrideMarkup : Number(local.markup_pct || 0);
+        const nextRetailRate =
+          Number(local.sync_price) === 1 || overrideMarkup !== null
+            ? Number((remote.rate * (1 + effectiveMarkup / 100)).toFixed(4))
+            : Number(local.rate_per_1000);
+
+        await tx.execute(
+          `UPDATE services SET
+             provider_rate = ?,
+             rate_per_1000 = ?,
+             min_qty = ?,
+             max_qty = ?,
+             markup_pct = ?
+           WHERE id = ?`,
+          [remote.rate, nextRetailRate, remote.min, remote.max, effectiveMarkup, local.id]
+        );
+        updated++;
+      }
+      await tx.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
+    });
+
+    await logActivity(
+      req.db,
+      req.user!.id,
+      'provider_services_synced',
+      `Synced ${updated} services for provider #${providerId} (${p.name})`,
+      getClientIp(req)
+    );
+    res.json({ updated, total: localServices.length, missing_remote: missingRemote });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Service sync failed.' });
+  }
+});
+
+adminRouter.post('/providers/:id/sync-orders', requirePermission('providers'), async (req, res) => {
+  const providerId = Number(req.params.id);
+  const summary = await syncProviderOrders(req.db, { providerId });
+  await req.db.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
+  res.json(summary);
+});
+
 // 5. Orders & Tasks
+adminRouter.post('/orders/sync-all', requirePermission('orders'), async (req, res) => {
+  const summary = await syncProviderOrders(req.db);
+  res.json(summary);
+});
+
+adminRouter.post('/orders/:id/sync', requirePermission('orders'), async (req, res) => {
+  const summary = await syncProviderOrders(req.db, { orderId: Number(req.params.id) });
+  res.json(summary);
+});
+
+adminRouter.post('/orders/:id/resend', requirePermission('orders'), async (req, res) => {
+  const result = await dispatchOrderToProvider(req.db, Number(req.params.id));
+  if (!result.ok) {
+    res.status(502).json({ error: result.error || 'Failed to send order to provider.' });
+    return;
+  }
+  await logActivity(
+    req.db,
+    req.user!.id,
+    'admin_order_resent',
+    `Resent order #${req.params.id} to provider (remote #${result.providerOrderId})`,
+    getClientIp(req)
+  );
+  res.json(result);
+});
 adminRouter.get('/orders', requirePermission('orders'), async (req, res) => {
   const status = String(req.query.status || 'all');
   const q = String(req.query.q || '').trim().toLowerCase();
@@ -681,16 +1066,53 @@ adminRouter.get('/tasks', requirePermission('orders'), async (req, res) => {
 });
 
 adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
+  const taskId = Number(req.params.id);
   const status = String(req.body?.status || '');
   if (!['pending', 'approved', 'rejected', 'completed'].includes(status)) {
     res.status(400).json({ error: 'Invalid task status.' });
     return;
   }
+
+  let note: string | null = req.body?.note ?? null;
+  if (status === 'approved' || status === 'completed') {
+    const task = await req.db.queryOne<{
+      id: number;
+      order_id: number;
+      task_type: 'refill' | 'cancel';
+      provider_id: number | null;
+      provider_order_id: string | null;
+    }>(
+      `SELECT t.id, t.order_id, t.task_type, o.provider_id, o.provider_order_id
+       FROM order_tasks t
+       JOIN orders o ON o.id = t.order_id
+       WHERE t.id = ?`,
+      [taskId]
+    );
+    if (task?.provider_id && task.provider_order_id) {
+      const provider = await req.db.queryOne<{ api_url: string; api_key_enc: string; status: string }>(
+        "SELECT api_url, api_key_enc, status FROM providers WHERE id = ? AND status = 'active'",
+        [task.provider_id]
+      );
+      const apiKey = provider ? decryptSecret(provider.api_key_enc) : '';
+      if (provider && apiKey) {
+        try {
+          const resp = await callSmmProvider(provider.api_url, apiKey, {
+            action: task.task_type,
+            order: task.provider_order_id,
+          });
+          note = note || `Provider ${task.task_type}: ${JSON.stringify(resp)}`;
+        } catch (err) {
+          note = note || `Provider ${task.task_type} error: ${err instanceof Error ? err.message : 'Failed'}`;
+        }
+      }
+    }
+  }
+
   await req.db.execute(
     'UPDATE order_tasks SET status = ?, note = COALESCE(?, note), updated_at = ? WHERE id = ?',
-    [status, req.body?.note ?? null, nowSqlStr(), Number(req.params.id)]
+    [status, note, nowSqlStr(), taskId]
   );
-  res.json({ ok: true });
+  res.json({ ok: true, note });
 });
 
 // 6. Payments, Methods & Bank Accounts
