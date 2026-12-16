@@ -29,7 +29,12 @@ import { dispatchOrderToProvider, syncProviderOrders } from '../services/orderSe
 import { sendMail } from '../services/mail.js';
 import { config } from '../config.js';
 import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
-import { getSupabaseStatus, syncSignupToSupabase } from '../services/supabaseClient.js';
+import {
+  getSupabaseStatus,
+  syncPasswordToSupabase,
+  syncSignupToSupabase,
+} from '../services/supabaseClient.js';
+import { parseNonNegativeInt, parsePositiveIntId } from '../utils/validation.js';
 
 export const adminRouter = Router();
 
@@ -41,8 +46,16 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
   const orderSummary = await req.db.queryOne<Record<string, number | string>>(
     `SELECT
        COUNT(*) as total_orders,
-       COALESCE(SUM(charge), 0) as total_revenue,
-       COALESCE(SUM(profit), 0) as total_profit,
+       COALESCE(SUM(CASE
+         WHEN status IN ('canceled', 'refunded') THEN 0
+         WHEN charge > refunded_amount THEN charge - refunded_amount
+         ELSE 0
+       END), 0) as total_revenue,
+       COALESCE(SUM(CASE
+         WHEN status IN ('canceled', 'refunded') THEN 0
+         WHEN status = 'partial' AND charge > 0 THEN profit * ((CASE WHEN charge > refunded_amount THEN charge - refunded_amount ELSE 0 END) / charge)
+         ELSE profit
+       END), 0) as total_profit,
        COALESCE(SUM(CASE WHEN status IN ('pending','processing','in_progress') THEN 1 ELSE 0 END), 0) as active_orders
      FROM orders`
   );
@@ -65,7 +78,11 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
   const dailySeries = await req.db.query<{ day: string; orders: number; revenue: number }>(
     `SELECT substr(created_at, 1, 10) as day,
             COUNT(*) as orders,
-            COALESCE(SUM(charge), 0) as revenue
+            COALESCE(SUM(CASE
+              WHEN status IN ('canceled', 'refunded') THEN 0
+              WHEN charge > refunded_amount THEN charge - refunded_amount
+              ELSE 0
+            END), 0) as revenue
      FROM orders
      WHERE created_at >= ?
      GROUP BY substr(created_at, 1, 10)
@@ -163,15 +180,6 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
   }
 
   const referralCode = generateReferralCode(d.username);
-  const supabaseSync = await syncSignupToSupabase(req.db, {
-    email: d.email,
-    password: d.password,
-    username: d.username,
-    first_name: d.first_name,
-    last_name: d.last_name,
-    phone: d.phone,
-    referral_code: referralCode,
-  });
 
   const ins = await req.db.execute(
     `INSERT INTO users (
@@ -190,9 +198,26 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
       d.balance,
       generateApiKey(),
       referralCode,
-      supabaseSync.supabaseUid,
+      null,
     ]
   );
+
+  const supabaseSync = await syncSignupToSupabase(req.db, {
+    email: d.email,
+    password: d.password,
+    username: d.username,
+    first_name: d.first_name,
+    last_name: d.last_name,
+    phone: d.phone,
+    referral_code: referralCode,
+  });
+
+  if (supabaseSync.supabaseUid) {
+    await req.db.execute('UPDATE users SET supabase_uid = ? WHERE id = ?', [
+      supabaseSync.supabaseUid,
+      ins.lastInsertRowid,
+    ]);
+  }
 
   const created = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [
     ins.lastInsertRowid,
@@ -214,7 +239,11 @@ const updateUserSchema = z.object({
 
 adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
   const actor = req.user!;
-  const targetId = Number(req.params.id);
+  const targetId = parsePositiveIntId(req.params.id);
+  if (!targetId) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
   const target = await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [targetId]);
   if (!target) {
     res.status(404).json({ error: 'User not found.' });
@@ -265,6 +294,11 @@ adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
       hashPassword(d.new_password),
       targetId,
     ]);
+    await req.db.execute('DELETE FROM sessions WHERE user_id = ? AND id != ?', [
+      targetId,
+      req.sessionId || '',
+    ]);
+    await syncPasswordToSupabase(target.supabase_uid, d.new_password);
   }
 
   await req.db.execute(
@@ -303,9 +337,17 @@ adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
 
 adminRouter.post('/users/:id/balance', requirePermission('users'), async (req, res) => {
   const actor = req.user!;
-  const targetId = Number(req.params.id);
+  const targetId = parsePositiveIntId(req.params.id);
+  if (!targetId) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
   const amount = Number(req.body?.amount);
   const type = String(req.body?.type || 'credit');
+  if (type !== 'credit' && type !== 'debit') {
+    res.status(400).json({ error: 'Adjustment type must be credit or debit.' });
+    return;
+  }
   const note = String(req.body?.note || 'Admin adjustment').slice(0, 200);
 
   if (!Number.isFinite(amount) || amount <= 0) {
@@ -315,8 +357,9 @@ adminRouter.post('/users/:id/balance', requirePermission('users'), async (req, r
 
   try {
     const newBalance = await req.db.transaction(async (tx) => {
+      const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
       const target = await tx.queryOne<{ id: number; balance: number }>(
-        'SELECT id, balance FROM users WHERE id = ?',
+        `SELECT id, balance FROM users WHERE id = ?${lockSuffix}`,
         [targetId]
       );
       if (!target) throw new Error('User not found.');
@@ -348,21 +391,30 @@ adminRouter.post('/users/:id/balance', requirePermission('users'), async (req, r
 });
 
 adminRouter.get('/users/:id/custom-rates', requirePermission('users'), async (req, res) => {
+  const userId = parsePositiveIntId(req.params.id);
+  if (!userId) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
   const rates = await req.db.query(
     `SELECT r.id, r.service_id, r.custom_rate, s.name as service_name, s.rate_per_1000
      FROM user_custom_rates r
      JOIN services s ON s.id = r.service_id
      WHERE r.user_id = ?`,
-    [Number(req.params.id)]
+    [userId]
   );
   res.json({ rates });
 });
 
 adminRouter.put('/users/:id/custom-rates', requirePermission('users'), async (req, res) => {
-  const userId = Number(req.params.id);
-  const serviceId = Number(req.body?.service_id);
+  const userId = parsePositiveIntId(req.params.id);
+  if (!userId) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
+  const serviceId = parsePositiveIntId(req.body?.service_id);
   const customRate = Number(req.body?.custom_rate);
-  if (!Number.isInteger(serviceId) || !Number.isFinite(customRate) || customRate < 0) {
+  if (!serviceId || !Number.isFinite(customRate) || customRate < 0) {
     res.status(400).json({ error: 'Valid service_id and custom_rate required.' });
     return;
   }
@@ -375,9 +427,15 @@ adminRouter.put('/users/:id/custom-rates', requirePermission('users'), async (re
 });
 
 adminRouter.delete('/users/:id/custom-rates/:rateId', requirePermission('users'), async (req, res) => {
+  const userId = parsePositiveIntId(req.params.id);
+  const rateId = parsePositiveIntId(req.params.rateId);
+  if (!userId || !rateId) {
+    res.status(400).json({ error: 'Invalid ID parameter.' });
+    return;
+  }
   await req.db.execute('DELETE FROM user_custom_rates WHERE id = ? AND user_id = ?', [
-    Number(req.params.rateId),
-    Number(req.params.id),
+    rateId,
+    userId,
   ]);
   res.json({ ok: true });
 });
@@ -408,7 +466,11 @@ adminRouter.post('/categories', requirePermission('services'), async (req, res) 
 });
 
 adminRouter.put('/categories/:id', requirePermission('services'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid category ID.' });
+    return;
+  }
   await req.db.execute(
     `UPDATE categories SET
        name = COALESCE(?, name),
@@ -430,7 +492,12 @@ adminRouter.put('/categories/:id', requirePermission('services'), async (req, re
 });
 
 adminRouter.delete('/categories/:id', requirePermission('services'), async (req, res) => {
-  await req.db.execute('DELETE FROM categories WHERE id = ?', [Number(req.params.id)]);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid category ID.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM categories WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
@@ -476,6 +543,18 @@ adminRouter.post('/services', requirePermission('services'), async (req, res) =>
     res.status(400).json({ error: 'max_qty must be >= min_qty.' });
     return;
   }
+  const catExists = await req.db.queryOne('SELECT id FROM categories WHERE id = ?', [d.category_id]);
+  if (!catExists) {
+    res.status(400).json({ error: 'Selected category does not exist.' });
+    return;
+  }
+  if (d.provider_id) {
+    const provExists = await req.db.queryOne('SELECT id FROM providers WHERE id = ?', [d.provider_id]);
+    if (!provExists) {
+      res.status(400).json({ error: 'Selected provider does not exist.' });
+      return;
+    }
+  }
   const ins = await req.db.execute(
     `INSERT INTO services (
       category_id, provider_id, provider_service_id, name, description, package_type,
@@ -507,13 +586,45 @@ adminRouter.post('/services', requirePermission('services'), async (req, res) =>
 });
 
 adminRouter.put('/services/:id', requirePermission('services'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid service ID.' });
+    return;
+  }
+  const existing = await req.db.queryOne<{ min_qty: number; max_qty: number }>(
+    'SELECT min_qty, max_qty FROM services WHERE id = ?',
+    [id]
+  );
+  if (!existing) {
+    res.status(404).json({ error: 'Service not found.' });
+    return;
+  }
   const parsed = serviceSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid service update.' });
     return;
   }
   const d = parsed.data;
+  const nextMin = d.min_qty ?? Number(existing.min_qty);
+  const nextMax = d.max_qty ?? Number(existing.max_qty);
+  if (nextMax < nextMin) {
+    res.status(400).json({ error: 'max_qty must be >= min_qty.' });
+    return;
+  }
+  if (d.category_id !== undefined) {
+    const catExists = await req.db.queryOne('SELECT id FROM categories WHERE id = ?', [d.category_id]);
+    if (!catExists) {
+      res.status(400).json({ error: 'Selected category does not exist.' });
+      return;
+    }
+  }
+  if (d.provider_id) {
+    const provExists = await req.db.queryOne('SELECT id FROM providers WHERE id = ?', [d.provider_id]);
+    if (!provExists) {
+      res.status(400).json({ error: 'Selected provider does not exist.' });
+      return;
+    }
+  }
   await req.db.execute(
     `UPDATE services SET
        category_id = COALESCE(?, category_id),
@@ -559,7 +670,11 @@ adminRouter.put('/services/:id', requirePermission('services'), async (req, res)
 });
 
 adminRouter.delete('/services/:id', requirePermission('services'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid service ID.' });
+    return;
+  }
   const used = await req.db.queryOne('SELECT id FROM orders WHERE service_id = ? LIMIT 1', [id]);
   if (used) {
     await req.db.execute('UPDATE services SET is_active = 0 WHERE id = ?', [id]);
@@ -627,7 +742,11 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
 });
 
 adminRouter.put('/providers/:id', requirePermission('providers'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const existing = await req.db.queryOne<{ id: number; name: string; api_url: string; status: string }>(
     'SELECT id, name, api_url, status FROM providers WHERE id = ?',
     [id]
@@ -672,14 +791,24 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
 });
 
 adminRouter.delete('/providers/:id', requirePermission('providers'), async (req, res) => {
-  await req.db.execute('DELETE FROM providers WHERE id = ?', [Number(req.params.id)]);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM providers WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
 adminRouter.post('/providers/:id/test', requirePermission('providers'), async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const p = await req.db.queryOne<{ id: number; api_url: string; api_key_enc: string }>(
     'SELECT id, api_url, api_key_enc FROM providers WHERE id = ?',
-    [Number(req.params.id)]
+    [id]
   );
   if (!p) {
     res.status(404).json({ error: 'Provider not found.' });
@@ -709,7 +838,11 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
 });
 
 adminRouter.get('/providers/:id/remote-services', requirePermission('providers'), async (req, res) => {
-  const providerId = Number(req.params.id);
+  const providerId = parsePositiveIntId(req.params.id);
+  if (!providerId) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const p = await req.db.queryOne<{ id: number; api_url: string; api_key_enc: string }>(
     'SELECT id, api_url, api_key_enc FROM providers WHERE id = ?',
     [providerId]
@@ -762,7 +895,11 @@ const importServicesSchema = z.object({
 });
 
 adminRouter.post('/providers/:id/import-services', requirePermission('providers'), async (req, res) => {
-  const providerId = Number(req.params.id);
+  const providerId = parsePositiveIntId(req.params.id);
+  if (!providerId) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const p = await req.db.queryOne<{ id: number; name: string }>(
     'SELECT id, name FROM providers WHERE id = ?',
     [providerId]
@@ -907,7 +1044,11 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
 });
 
 adminRouter.post('/providers/:id/sync-services', requirePermission('providers'), async (req, res) => {
-  const providerId = Number(req.params.id);
+  const providerId = parsePositiveIntId(req.params.id);
+  if (!providerId) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const p = await req.db.queryOne<{ id: number; name: string; api_url: string; api_key_enc: string }>(
     'SELECT id, name, api_url, api_key_enc FROM providers WHERE id = ?',
     [providerId]
@@ -986,7 +1127,11 @@ adminRouter.post('/providers/:id/sync-services', requirePermission('providers'),
 });
 
 adminRouter.post('/providers/:id/sync-orders', requirePermission('providers'), async (req, res) => {
-  const providerId = Number(req.params.id);
+  const providerId = parsePositiveIntId(req.params.id);
+  if (!providerId) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
   const summary = await syncProviderOrders(req.db, { providerId });
   await req.db.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
   res.json(summary);
@@ -999,12 +1144,22 @@ adminRouter.post('/orders/sync-all', requirePermission('orders'), async (req, re
 });
 
 adminRouter.post('/orders/:id/sync', requirePermission('orders'), async (req, res) => {
-  const summary = await syncProviderOrders(req.db, { orderId: Number(req.params.id) });
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
+  const summary = await syncProviderOrders(req.db, { orderId });
   res.json(summary);
 });
 
 adminRouter.post('/orders/:id/resend', requirePermission('orders'), async (req, res) => {
-  const result = await dispatchOrderToProvider(req.db, Number(req.params.id));
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
+  const result = await dispatchOrderToProvider(req.db, orderId);
   if (!result.ok) {
     res.status(502).json({ error: result.error || 'Failed to send order to provider.' });
     return;
@@ -1048,10 +1203,25 @@ adminRouter.get('/orders', requirePermission('orders'), async (req, res) => {
 });
 
 adminRouter.put('/orders/:id', requirePermission('orders'), async (req, res) => {
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
   const nextStatus = String(req.body?.status || '').trim();
-  const startCount = req.body?.start_count !== undefined ? Number(req.body.start_count) : undefined;
-  const remains = req.body?.remains !== undefined ? Number(req.body.remains) : undefined;
+  const startCount =
+    req.body?.start_count !== undefined ? parseNonNegativeInt(req.body.start_count) : undefined;
+  const remains =
+    req.body?.remains !== undefined ? parseNonNegativeInt(req.body.remains) : undefined;
+
+  if (req.body?.start_count !== undefined && startCount === null) {
+    res.status(400).json({ error: 'start_count must be a non-negative integer.' });
+    return;
+  }
+  if (req.body?.remains !== undefined && remains === null) {
+    res.status(400).json({ error: 'remains must be a non-negative integer.' });
+    return;
+  }
 
   const allowed = ['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'];
   if (!allowed.includes(nextStatus)) {
@@ -1061,38 +1231,55 @@ adminRouter.put('/orders/:id', requirePermission('orders'), async (req, res) => 
 
   try {
     await req.db.transaction(async (tx) => {
+      const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
       const order = await tx.queryOne<{
         id: number;
         user_id: number;
         status: string;
         charge: number;
         quantity: number;
-      }>('SELECT id, user_id, status, charge, quantity FROM orders WHERE id = ?', [orderId]);
+        remains: number;
+        refunded_amount: number;
+      }>(
+        `SELECT id, user_id, status, charge, quantity, remains, refunded_amount FROM orders WHERE id = ?${lockSuffix}`,
+        [orderId]
+      );
       if (!order) throw new Error('Order not found.');
+      if (remains !== undefined && remains !== null && remains > order.quantity) {
+        throw new Error('Remains cannot exceed order quantity.');
+      }
 
-      const wasRefunded = order.status === 'canceled' || order.status === 'refunded';
-      const willRefund = nextStatus === 'canceled' || nextStatus === 'refunded';
+      const chargeTotal = Number(order.charge);
+      const alreadyRefunded = Number(order.refunded_amount || 0);
+      const isTerminalRefund = nextStatus === 'canceled' || nextStatus === 'refunded';
+      let deltaRefund = 0;
+      let nextRefundedAmount = alreadyRefunded;
 
-      if (!wasRefunded && willRefund) {
-        const u = (await tx.queryOne<{ balance: number; spent: number }>(
-          'SELECT balance, spent FROM users WHERE id = ?',
+      if (isTerminalRefund) {
+        deltaRefund = Math.max(0, Number((chargeTotal - alreadyRefunded).toFixed(4)));
+        nextRefundedAmount = chargeTotal;
+      } else if (nextStatus === 'partial') {
+        const effectiveRemains =
+          remains !== undefined && remains !== null ? remains : Number(order.remains || 0);
+        if (effectiveRemains > 0 && effectiveRemains < order.quantity) {
+          const targetRefund = Math.min(
+            chargeTotal,
+            Number(((effectiveRemains / order.quantity) * chargeTotal).toFixed(4))
+          );
+          deltaRefund = Math.max(0, Number((targetRefund - alreadyRefunded).toFixed(4)));
+          nextRefundedAmount = Number((alreadyRefunded + deltaRefund).toFixed(4));
+        }
+      }
+
+      if (deltaRefund > 0) {
+        const u = await tx.queryOne<{ balance: number; spent: number }>(
+          `SELECT balance, spent FROM users WHERE id = ?${lockSuffix}`,
           [order.user_id]
-        ))!;
-        await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-          Number((Number(u.balance) + Number(order.charge)).toFixed(4)),
-          Math.max(0, Number((Number(u.spent) - Number(order.charge)).toFixed(4))),
-          order.user_id,
-        ]);
-      } else if (nextStatus === 'partial' && remains !== undefined && remains > 0 && remains < order.quantity) {
-        const refundAmt = Number(((remains / order.quantity) * Number(order.charge)).toFixed(4));
-        if (refundAmt > 0 && order.status !== 'partial') {
-          const u = (await tx.queryOne<{ balance: number; spent: number }>(
-            'SELECT balance, spent FROM users WHERE id = ?',
-            [order.user_id]
-          ))!;
+        );
+        if (u) {
           await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-            Number((Number(u.balance) + refundAmt).toFixed(4)),
-            Math.max(0, Number((Number(u.spent) - refundAmt).toFixed(4))),
+            Number((Number(u.balance) + deltaRefund).toFixed(4)),
+            Math.max(0, Number((Number(u.spent) - deltaRefund).toFixed(4))),
             order.user_id,
           ]);
         }
@@ -1103,9 +1290,17 @@ adminRouter.put('/orders/:id', requirePermission('orders'), async (req, res) => 
            status = ?,
            start_count = COALESCE(?, start_count),
            remains = COALESCE(?, remains),
+           refunded_amount = ?,
            updated_at = ?
          WHERE id = ?`,
-        [nextStatus, startCount ?? null, remains ?? null, nowSqlStr(), orderId]
+        [
+          nextStatus,
+          startCount ?? null,
+          remains ?? (nextStatus === 'completed' ? 0 : null),
+          nextRefundedAmount,
+          nowSqlStr(),
+          orderId,
+        ]
       );
 
       await logActivity(tx, req.user!.id, 'admin_order_updated', `Order #${orderId} -> ${nextStatus}`, getClientIp(req));
@@ -1129,7 +1324,11 @@ adminRouter.get('/tasks', requirePermission('orders'), async (req, res) => {
 });
 
 adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
-  const taskId = Number(req.params.id);
+  const taskId = parsePositiveIntId(req.params.id);
+  if (!taskId) {
+    res.status(400).json({ error: 'Invalid task ID.' });
+    return;
+  }
   const status = String(req.body?.status || '');
   if (!['pending', 'approved', 'rejected', 'completed'].includes(status)) {
     res.status(400).json({ error: 'Invalid task status.' });
@@ -1191,18 +1390,25 @@ adminRouter.get('/payments', requirePermission('payments'), async (req, res) => 
 });
 
 adminRouter.post('/payments/:id/approve', requirePermission('payments'), async (req, res) => {
-  const paymentId = Number(req.params.id);
+  const paymentId = parsePositiveIntId(req.params.id);
+  if (!paymentId) {
+    res.status(400).json({ error: 'Invalid payment ID.' });
+    return;
+  }
   const settings = await getSettingsMap(req.db);
 
   try {
     await req.db.transaction(async (tx) => {
+      const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
       const p = await tx.queryOne<{
         id: number;
         user_id: number;
         amount: number;
         total_credited: number;
         status: string;
-      }>('SELECT id, user_id, amount, total_credited, status FROM payments WHERE id = ?', [paymentId]);
+      }>(`SELECT id, user_id, amount, total_credited, status FROM payments WHERE id = ?${lockSuffix}`, [
+        paymentId,
+      ]);
       if (!p) throw new Error('Payment not found.');
       if (p.status !== 'pending') throw new Error('Only pending payments can be approved.');
 
@@ -1212,7 +1418,7 @@ adminRouter.post('/payments/:id/approve', requirePermission('payments'), async (
       ]);
 
       const payer = (await tx.queryOne<{ balance: number; referred_by: number | null }>(
-        'SELECT balance, referred_by FROM users WHERE id = ?',
+        `SELECT balance, referred_by FROM users WHERE id = ?${lockSuffix}`,
         [p.user_id]
       ))!;
       await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
@@ -1225,7 +1431,7 @@ adminRouter.post('/payments/:id/approve', requirePermission('payments'), async (
         const comm = Number(((Number(p.amount) * pct) / 100).toFixed(4));
         if (comm > 0) {
           const refUser = await tx.queryOne<{ balance: number }>(
-            'SELECT balance FROM users WHERE id = ?',
+            `SELECT balance FROM users WHERE id = ?${lockSuffix}`,
             [payer.referred_by]
           );
           if (refUser) {
@@ -1256,7 +1462,11 @@ adminRouter.post('/payments/:id/approve', requirePermission('payments'), async (
 });
 
 adminRouter.post('/payments/:id/reject', requirePermission('payments'), async (req, res) => {
-  const paymentId = Number(req.params.id);
+  const paymentId = parsePositiveIntId(req.params.id);
+  if (!paymentId) {
+    res.status(400).json({ error: 'Invalid payment ID.' });
+    return;
+  }
   const p = await req.db.queryOne<{ status: string }>('SELECT status FROM payments WHERE id = ?', [
     paymentId,
   ]);
@@ -1280,7 +1490,11 @@ adminRouter.get('/payment-methods', requirePermission('payments'), async (req, r
 });
 
 adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid payment method ID.' });
+    return;
+  }
   await req.db.execute(
     `UPDATE payment_methods SET
        name = COALESCE(?, name),
@@ -1324,7 +1538,12 @@ adminRouter.post('/bank-accounts', requirePermission('payments'), async (req, re
 });
 
 adminRouter.delete('/bank-accounts/:id', requirePermission('payments'), async (req, res) => {
-  await req.db.execute('DELETE FROM bank_accounts WHERE id = ?', [Number(req.params.id)]);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid bank account ID.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM bank_accounts WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
@@ -1339,7 +1558,11 @@ adminRouter.get('/tickets', requirePermission('tickets'), async (req, res) => {
 });
 
 adminRouter.get('/tickets/:id', requirePermission('tickets'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
   const ticket = await req.db.queryOne(
     'SELECT t.*, u.username, u.email FROM tickets t JOIN users u ON u.id = t.user_id WHERE t.id = ?',
     [id]
@@ -1354,10 +1577,19 @@ adminRouter.get('/tickets/:id', requirePermission('tickets'), async (req, res) =
 });
 
 adminRouter.post('/tickets/:id/reply', requirePermission('tickets'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
   const message = String(req.body?.message || '').trim();
-  if (!message) {
+  if (!message || message.length > 5000) {
     res.status(400).json({ error: 'Reply message is required.' });
+    return;
+  }
+  const ticket = await req.db.queryOne<{ id: number }>('SELECT id FROM tickets WHERE id = ?', [id]);
+  if (!ticket) {
+    res.status(404).json({ error: 'Ticket not found.' });
     return;
   }
   await req.db.transaction(async (tx) => {
@@ -1374,6 +1606,11 @@ adminRouter.post('/tickets/:id/reply', requirePermission('tickets'), async (req,
 });
 
 adminRouter.put('/tickets/:id/status', requirePermission('tickets'), async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
   const status = String(req.body?.status || '');
   if (!['pending', 'answered', 'closed'].includes(status)) {
     res.status(400).json({ error: 'Invalid ticket status.' });
@@ -1382,7 +1619,7 @@ adminRouter.put('/tickets/:id/status', requirePermission('tickets'), async (req,
   await req.db.execute('UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?', [
     status,
     nowSqlStr(),
-    Number(req.params.id),
+    id,
   ]);
   res.json({ ok: true });
 });
@@ -1396,6 +1633,11 @@ adminRouter.get('/child-panels', requirePermission('child_panels'), async (req, 
 });
 
 adminRouter.put('/child-panels/:id', requirePermission('child_panels'), async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid child panel ID.' });
+    return;
+  }
   const status = String(req.body?.status || '');
   if (!['pending', 'active', 'suspended', 'canceled'].includes(status)) {
     res.status(400).json({ error: 'Invalid child panel status.' });
@@ -1403,7 +1645,7 @@ adminRouter.put('/child-panels/:id', requirePermission('child_panels'), async (r
   }
   await req.db.execute('UPDATE child_panels SET status = ? WHERE id = ?', [
     status,
-    Number(req.params.id),
+    id,
   ]);
   res.json({ ok: true });
 });
@@ -1458,7 +1700,12 @@ adminRouter.post('/blog', requirePermission('appearance'), async (req, res) => {
 });
 
 adminRouter.delete('/blog/:id', requirePermission('appearance'), async (req, res) => {
-  await req.db.execute('DELETE FROM blog_posts WHERE id = ?', [Number(req.params.id)]);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid blog post ID.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM blog_posts WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
@@ -1477,7 +1724,12 @@ adminRouter.post('/news', requirePermission('appearance'), async (req, res) => {
 });
 
 adminRouter.delete('/news/:id', requirePermission('appearance'), async (req, res) => {
-  await req.db.execute('DELETE FROM news_updates WHERE id = ?', [Number(req.params.id)]);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid announcement ID.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM news_updates WHERE id = ?', [id]);
   res.json({ ok: true });
 });
 
@@ -1606,11 +1858,21 @@ adminRouter.post('/currencies', requirePermission('settings'), async (req, res) 
 });
 
 adminRouter.put('/currencies/:id', requirePermission('settings'), async (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid currency ID.' });
+    return;
+  }
+  const rate =
+    req.body?.rate_to_usd !== undefined ? Number(req.body.rate_to_usd) : null;
+  if (rate !== null && (!Number.isFinite(rate) || rate <= 0)) {
+    res.status(400).json({ error: 'rate_to_usd must be a positive number.' });
+    return;
+  }
   await req.db.execute(
     'UPDATE currencies SET rate_to_usd = COALESCE(?, rate_to_usd), is_active = COALESCE(?, is_active) WHERE id = ?',
     [
-      req.body?.rate_to_usd !== undefined ? Number(req.body.rate_to_usd) : null,
+      rate,
       req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : null,
       id,
     ]
@@ -1629,25 +1891,66 @@ adminRouter.get('/logs', requirePermission('logs'), async (req, res) => {
   res.json({ activity, guard });
 });
 
-adminRouter.get('/backups', requirePermission('logs'), (_req, res) => {
+adminRouter.get('/backups', requirePermission('logs'), (req, res) => {
   fs.mkdirSync(config.backupDir, { recursive: true });
   const files = fs
     .readdirSync(config.backupDir)
-    .filter((f) => f.endsWith('.db'))
+    .filter((f) => f.endsWith('.db') || f.endsWith('.json'))
     .map((f) => {
       const st = fs.statSync(path.join(config.backupDir, f));
       return { filename: f, size: st.size, created_at: st.mtime.toISOString() };
     })
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  res.json({ backups: files });
+  res.json({ backups: files, dialect: req.db.dialect });
 });
 
 adminRouter.post('/backups', requirePermission('logs'), async (req, res) => {
   try {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `starprosmm-backup-${stamp}.db`;
+    if (req.db.dialect === 'sqlite') {
+      const filename = `starprosmm-backup-${stamp}.db`;
+      const dest = path.join(config.backupDir, filename);
+      await createSqliteBackup(req.db, dest);
+      await logActivity(req.db, req.user!.id, 'database_backup_created', filename, getClientIp(req));
+      res.status(201).json({ filename });
+      return;
+    }
+
+    fs.mkdirSync(config.backupDir, { recursive: true });
+    const filename = `starprosmm-snapshot-${stamp}.json`;
     const dest = path.join(config.backupDir, filename);
-    await createSqliteBackup(req.db, dest);
+    const exportTables = [
+      'currencies',
+      'categories',
+      'services',
+      'orders',
+      'order_tasks',
+      'payment_methods',
+      'bank_accounts',
+      'payments',
+      'fund_transfers',
+      'ticket_subjects',
+      'tickets',
+      'ticket_messages',
+      'child_panels',
+      'cms_pages',
+      'blog_posts',
+      'news_updates',
+      'modules',
+    ];
+    const snapshot: Record<string, unknown> = {
+      exported_at: new Date().toISOString(),
+      dialect: req.db.dialect,
+      tables: {},
+    };
+    const tablesObj = snapshot.tables as Record<string, unknown[]>;
+    for (const table of exportTables) {
+      tablesObj[table] = await req.db.query(`SELECT * FROM ${table}`);
+    }
+    tablesObj.users = await req.db.query(
+      'SELECT id, username, email, first_name, last_name, role, status, balance, spent, debit_limit, currency_code, referral_code, referred_by, email_verified, supabase_uid, created_at FROM users'
+    );
+    fs.writeFileSync(dest, JSON.stringify(snapshot, null, 2), 'utf8');
     await logActivity(req.db, req.user!.id, 'database_backup_created', filename, getClientIp(req));
     res.status(201).json({ filename });
   } catch (err) {
@@ -1657,7 +1960,7 @@ adminRouter.post('/backups', requirePermission('logs'), async (req, res) => {
 
 adminRouter.get('/backups/:filename', requirePermission('logs'), (req, res) => {
   const safeName = path.basename(req.params.filename);
-  if (!safeName.endsWith('.db')) {
+  if (!safeName.endsWith('.db') && !safeName.endsWith('.json')) {
     res.status(400).json({ error: 'Invalid backup filename.' });
     return;
   }

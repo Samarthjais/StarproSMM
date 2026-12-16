@@ -17,9 +17,11 @@ import {
   Menu,
   X,
   ExternalLink,
+  Layers,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useApp } from '@/context/AppContext';
+import type { AdminPermission } from '@shared/types';
 import {
   AdminOrdersTab,
   AdminProvidersTab,
@@ -28,6 +30,7 @@ import {
 } from './AdminUsersAndOrders';
 import {
   AdminAppearanceTab,
+  AdminChildPanelsTab,
   AdminLogsTab,
   AdminPaymentsTab,
   AdminSettingsTab,
@@ -42,44 +45,54 @@ type AdminTab =
   | 'orders'
   | 'payments'
   | 'tickets'
+  | 'child-panels'
   | 'appearance'
   | 'settings'
   | 'logs';
 
+interface NavItem {
+  id: AdminTab;
+  path: string;
+  label: string;
+  icon: typeof BarChart3;
+  perm: AdminPermission;
+}
+
 interface NavGroup {
   label: string;
-  items: Array<{ id: AdminTab; path: string; label: string; icon: typeof BarChart3 }>;
+  items: NavItem[];
 }
 
 const NAV_GROUPS: NavGroup[] = [
   {
     label: 'Operations',
     items: [
-      { id: 'overview', path: '/admin', label: 'Overview', icon: BarChart3 },
-      { id: 'users', path: '/admin/users', label: 'Users', icon: Users },
-      { id: 'orders', path: '/admin/orders', label: 'Orders', icon: ShoppingBag },
+      { id: 'overview', path: '/admin', label: 'Overview', icon: BarChart3, perm: 'reports' },
+      { id: 'users', path: '/admin/users', label: 'Users', icon: Users, perm: 'users' },
+      { id: 'orders', path: '/admin/orders', label: 'Orders', icon: ShoppingBag, perm: 'orders' },
     ],
   },
   {
     label: 'Catalog & Supply',
     items: [
-      { id: 'services', path: '/admin/services', label: 'Services', icon: Package },
-      { id: 'providers', path: '/admin/providers', label: 'Providers', icon: Server },
+      { id: 'services', path: '/admin/services', label: 'Services', icon: Package, perm: 'services' },
+      { id: 'providers', path: '/admin/providers', label: 'Providers', icon: Server, perm: 'providers' },
     ],
   },
   {
     label: 'Finance & Support',
     items: [
-      { id: 'payments', path: '/admin/payments', label: 'Payments', icon: CreditCard },
-      { id: 'tickets', path: '/admin/tickets', label: 'Tickets', icon: LifeBuoy },
+      { id: 'payments', path: '/admin/payments', label: 'Payments', icon: CreditCard, perm: 'payments' },
+      { id: 'tickets', path: '/admin/tickets', label: 'Tickets', icon: LifeBuoy, perm: 'tickets' },
+      { id: 'child-panels', path: '/admin/child-panels', label: 'Child Panels', icon: Layers, perm: 'child_panels' },
     ],
   },
   {
     label: 'Platform',
     items: [
-      { id: 'appearance', path: '/admin/appearance', label: 'Appearance & CMS', icon: Palette },
-      { id: 'settings', path: '/admin/settings', label: 'Settings & Modules', icon: Settings },
-      { id: 'logs', path: '/admin/logs', label: 'Logs & Backups', icon: ShieldAlert },
+      { id: 'appearance', path: '/admin/appearance', label: 'Appearance & CMS', icon: Palette, perm: 'appearance' },
+      { id: 'settings', path: '/admin/settings', label: 'Settings & Modules', icon: Settings, perm: 'settings' },
+      { id: 'logs', path: '/admin/logs', label: 'Logs & Backups', icon: ShieldAlert, perm: 'logs' },
     ],
   },
 ];
@@ -108,10 +121,33 @@ export function AdminDashboard() {
   } | null>(null);
   const [series, setSeries] = useState<Array<{ day: string; orders: number; revenue: number }>>([]);
   const [loadingOverview, setLoadingOverview] = useState(false);
+  const [overviewError, setOverviewError] = useState('');
+
+  const hasPerm = (perm: AdminPermission): boolean => {
+    if (!user) return false;
+    if (user.role === 'superadmin' || user.permissions?.all) return true;
+    return Boolean(user.permissions?.[perm]);
+  };
+
+  const visibleNavGroups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => hasPerm(item.perm)),
+  })).filter((group) => group.items.length > 0);
+
+  const permittedTabs = visibleNavGroups.flatMap((g) => g.items);
+  const activeNav = ALL_TABS.find((t) => t.id === tab) || ALL_TABS[0];
+  const canViewActiveTab = hasPerm(activeNav.perm);
 
   useEffect(() => {
-    if (tab === 'overview') {
+    if (!canViewActiveTab && permittedTabs.length > 0) {
+      navigate(permittedTabs[0].path, { replace: true });
+    }
+  }, [canViewActiveTab, permittedTabs, navigate]);
+
+  useEffect(() => {
+    if (tab === 'overview' && canViewActiveTab) {
       setLoadingOverview(true);
+      setOverviewError('');
       void apiFetch<{
         kpis: Record<string, number>;
         database?: {
@@ -127,10 +163,14 @@ export function AdminDashboard() {
           setDbInfo(res.database || null);
           setSeries(res.dailySeries);
         })
-        .catch(() => {})
+        .catch((err) => {
+          setOverviewError(
+            err instanceof Error ? err.message : 'Unable to load dashboard analytics.'
+          );
+        })
         .finally(() => setLoadingOverview(false));
     }
-  }, [tab]);
+  }, [tab, canViewActiveTab]);
 
   async function handleAdminSignOut() {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
@@ -138,7 +178,6 @@ export function AdminDashboard() {
     navigate('/admin', { replace: true });
   }
 
-  const activeNav = ALL_TABS.find((t) => t.id === tab) || ALL_TABS[0];
   const roleLabel = user?.role === 'superadmin' ? 'Super Admin' : 'Staff';
 
   return (
@@ -179,7 +218,7 @@ export function AdminDashboard() {
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-          {NAV_GROUPS.map((group) => (
+          {visibleNavGroups.map((group) => (
             <div key={group.label} className="space-y-1">
               <div className="px-3 pb-1 text-[11px] font-medium text-slate-500">
                 {group.label}
@@ -270,8 +309,20 @@ export function AdminDashboard() {
             </div>
           )}
 
-          {tab === 'overview' && (
+          {!canViewActiveTab && permittedTabs.length === 0 && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-4 text-xs text-amber-200">
+              No administrative permissions are assigned to this staff account yet. Ask a Super Admin to grant section access.
+            </div>
+          )}
+
+          {canViewActiveTab && tab === 'overview' && (
             <div className="space-y-6">
+              {overviewError && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+                  {overviewError}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
                   <div className="text-xs text-slate-400">Registered Users</div>
@@ -286,10 +337,15 @@ export function AdminDashboard() {
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <div className="text-xs text-slate-400">Gross Order Revenue</div>
+                  <div className="text-xs text-slate-400">Net Order Revenue · Profit</div>
                   <div className="text-2xl font-bold text-cyan-300 tabular-nums mt-1.5">
                     {loadingOverview ? '—' : `$${Number(kpis.total_revenue || 0).toFixed(2)}`}
                   </div>
+                  {!loadingOverview && (
+                    <div className="text-[11px] text-emerald-400 tabular-nums mt-1">
+                      Est. Profit: ${Number(kpis.total_profit || 0).toFixed(2)}
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
                   <div className="text-xs text-slate-400">Pending Deposits · Open Tickets</div>
@@ -357,15 +413,16 @@ export function AdminDashboard() {
             </div>
           )}
 
-          {tab === 'users' && <AdminUsersTab />}
-          {tab === 'services' && <AdminServicesTab />}
-          {tab === 'providers' && <AdminProvidersTab />}
-          {tab === 'orders' && <AdminOrdersTab />}
-          {tab === 'payments' && <AdminPaymentsTab />}
-          {tab === 'tickets' && <AdminTicketsTab />}
-          {tab === 'appearance' && <AdminAppearanceTab />}
-          {tab === 'settings' && <AdminSettingsTab />}
-          {tab === 'logs' && <AdminLogsTab />}
+          {canViewActiveTab && tab === 'users' && <AdminUsersTab />}
+          {canViewActiveTab && tab === 'services' && <AdminServicesTab />}
+          {canViewActiveTab && tab === 'providers' && <AdminProvidersTab />}
+          {canViewActiveTab && tab === 'orders' && <AdminOrdersTab />}
+          {canViewActiveTab && tab === 'payments' && <AdminPaymentsTab />}
+          {canViewActiveTab && tab === 'tickets' && <AdminTicketsTab />}
+          {canViewActiveTab && tab === 'child-panels' && <AdminChildPanelsTab />}
+          {canViewActiveTab && tab === 'appearance' && <AdminAppearanceTab />}
+          {canViewActiveTab && tab === 'settings' && <AdminSettingsTab />}
+          {canViewActiveTab && tab === 'logs' && <AdminLogsTab />}
         </main>
       </div>
     </div>

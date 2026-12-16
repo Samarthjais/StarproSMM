@@ -370,6 +370,41 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 3,
+    name: 'add_orders_refunded_amount',
+    up: async (db) => {
+      if (db.dialect === 'postgres') {
+        await db.execRaw(
+          'ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_amount DOUBLE PRECISION NOT NULL DEFAULT 0;'
+        );
+      } else {
+        const cols = await db.query<{ name: string }>('PRAGMA table_info(orders)');
+        if (!cols.some((c) => c.name === 'refunded_amount')) {
+          await db.execRaw('ALTER TABLE orders ADD COLUMN refunded_amount REAL NOT NULL DEFAULT 0;');
+        }
+      }
+
+      await db.execute(
+        "UPDATE orders SET refunded_amount = charge WHERE status IN ('canceled', 'refunded') AND refunded_amount = 0"
+      );
+
+      const partials = await db.query<{
+        id: number;
+        charge: number;
+        quantity: number;
+        remains: number;
+      }>(
+        "SELECT id, charge, quantity, remains FROM orders WHERE status = 'partial' AND remains > 0 AND remains < quantity AND refunded_amount = 0"
+      );
+      for (const p of partials) {
+        const refundedAmt = Number(((Number(p.remains) / Number(p.quantity)) * Number(p.charge)).toFixed(4));
+        if (refundedAmt > 0) {
+          await db.execute('UPDATE orders SET refunded_amount = ? WHERE id = ?', [refundedAmt, p.id]);
+        }
+      }
+    },
+  },
 ];
 
 export async function runMigrations(db: DbClient): Promise<void> {

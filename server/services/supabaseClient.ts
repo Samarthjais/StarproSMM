@@ -412,3 +412,22 @@ export async function syncProfileUpdateToSupabase(
     return false;
   }
 }
+
+export async function syncPasswordToSupabase(
+  supabaseUid: string | null | undefined,
+  newPassword: string
+): Promise<boolean> {
+  const secretKey = getEffectiveSecretKey();
+  if (!supabaseUid || !isSupabaseConfigured() || !secretKey) {
+    return false;
+  }
+  try {
+    const admin = createStatelessClient(secretKey);
+    const { error } = await admin.auth.admin.updateUserById(supabaseUid, {
+      password: newPassword,
+    });
+    return !error;
+  } catch {
+    return false;
+  }
+}

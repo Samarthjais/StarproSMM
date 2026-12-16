@@ -8,9 +8,13 @@ import {
 } from '../services/orderService.js';
 import { getSettingsMap, isModuleEnabled } from '../services/settings.js';
 import { generateApiKey, hashPassword, verifyPassword } from '../utils/crypto.js';
-import { logActivity } from '../services/audit.js';
+import { logActivity, logGuard } from '../services/audit.js';
 import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
-import { syncProfileUpdateToSupabase } from '../services/supabaseClient.js';
+import {
+  syncPasswordToSupabase,
+  syncProfileUpdateToSupabase,
+} from '../services/supabaseClient.js';
+import { parsePositiveIntId } from '../utils/validation.js';
 
 export const panelRouter = Router();
 
@@ -243,7 +247,11 @@ panelRouter.get('/orders', async (req, res) => {
 });
 
 panelRouter.post('/orders/:id/task', async (req, res) => {
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
   const taskType = String(req.body?.task_type || '').trim();
   if (taskType !== 'refill' && taskType !== 'cancel') {
     res.status(400).json({ error: 'Task type must be refill or cancel.' });
@@ -425,28 +433,36 @@ panelRouter.post('/transfer-funds', async (req, res) => {
 
   try {
     const transferId = await req.db.transaction(async (tx) => {
-      const sender = (await tx.queryOne<{
-        id: number;
-        username: string;
-        balance: number;
-        status: string;
-      }>('SELECT id, username, balance, status FROM users WHERE id = ?', [req.user!.id]))!;
+      const receiverLookup = await tx.queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
+        [parsed.data.recipient, parsed.data.recipient]
+      );
+      if (!receiverLookup) {
+        throw new Error('Recipient user not found.');
+      }
+      if (receiverLookup.id === req.user!.id) {
+        throw new Error('Cannot transfer funds to your own account.');
+      }
 
-      const receiver = await tx.queryOne<{
+      const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+      const orderedIds = [req.user!.id, receiverLookup.id].sort((a, b) => a - b);
+      const lockedRows = await tx.query<{
         id: number;
         username: string;
         balance: number;
         status: string;
       }>(
-        'SELECT id, username, balance, status FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
-        [parsed.data.recipient, parsed.data.recipient]
+        `SELECT id, username, balance, status FROM users WHERE id IN (?, ?) ORDER BY id ASC${lockSuffix}`,
+        orderedIds
       );
+      const sender = lockedRows.find((r) => Number(r.id) === req.user!.id);
+      const receiver = lockedRows.find((r) => Number(r.id) === receiverLookup.id);
 
+      if (!sender || sender.status !== 'active') {
+        throw new Error('Sender account is not active.');
+      }
       if (!receiver) {
         throw new Error('Recipient user not found.');
-      }
-      if (receiver.id === sender.id) {
-        throw new Error('Cannot transfer funds to your own account.');
       }
       if (receiver.status !== 'active') {
         throw new Error('Recipient account is not active.');
@@ -455,10 +471,13 @@ panelRouter.post('/transfer-funds', async (req, res) => {
         throw new Error('Insufficient balance for transfer.');
       }
 
-      await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
-        Number((Number(sender.balance) - amount).toFixed(4)),
-        sender.id,
-      ]);
+      const debitRes = await tx.execute(
+        "UPDATE users SET balance = ? WHERE id = ? AND status = 'active' AND balance >= ?",
+        [Number((Number(sender.balance) - amount).toFixed(4)), sender.id, amount]
+      );
+      if (debitRes.changes !== 1) {
+        throw new Error('Insufficient balance for transfer.');
+      }
       await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
         Number((Number(receiver.balance) + amount).toFixed(4)),
         receiver.id,
@@ -541,7 +560,11 @@ panelRouter.post('/tickets', async (req, res) => {
 });
 
 panelRouter.get('/tickets/:id', async (req, res) => {
-  const ticketId = Number(req.params.id);
+  const ticketId = parsePositiveIntId(req.params.id);
+  if (!ticketId) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
   const ticket = await req.db.queryOne(
     'SELECT * FROM tickets WHERE id = ? AND user_id = ?',
     [ticketId, req.user!.id]
@@ -559,7 +582,11 @@ panelRouter.get('/tickets/:id', async (req, res) => {
 });
 
 panelRouter.post('/tickets/:id/reply', async (req, res) => {
-  const ticketId = Number(req.params.id);
+  const ticketId = parsePositiveIntId(req.params.id);
+  if (!ticketId) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
   const message = String(req.body?.message || '').trim();
   if (!message || message.length > 5000) {
     res.status(400).json({ error: 'Reply message is required.' });
@@ -675,18 +702,29 @@ panelRouter.post('/child-panels', async (req, res) => {
       if (existing) {
         throw new Error('That domain is already registered.');
       }
-      const u = (await tx.queryOne<{ balance: number; spent: number }>(
-        'SELECT balance, spent FROM users WHERE id = ?',
+      const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+      const u = (await tx.queryOne<{ balance: number; spent: number; status: string }>(
+        `SELECT balance, spent, status FROM users WHERE id = ?${lockSuffix}`,
         [req.user!.id]
       ))!;
+      if (u.status !== 'active') {
+        throw new Error('User account is not active.');
+      }
       if (Number(u.balance) < price) {
         throw new Error(`Insufficient balance. Child panel costs $${price}/month.`);
       }
-      await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-        Number((Number(u.balance) - price).toFixed(4)),
-        Number((Number(u.spent) + price).toFixed(4)),
-        req.user!.id,
-      ]);
+      const debitRes = await tx.execute(
+        "UPDATE users SET balance = ?, spent = ? WHERE id = ? AND status = 'active' AND balance >= ?",
+        [
+          Number((Number(u.balance) - price).toFixed(4)),
+          Number((Number(u.spent) + price).toFixed(4)),
+          req.user!.id,
+          price,
+        ]
+      );
+      if (debitRes.changes !== 1) {
+        throw new Error(`Insufficient balance. Child panel costs $${price}/month.`);
+      }
       const ins = await tx.execute(
         `INSERT INTO child_panels (user_id, domain, currency_code, admin_username, monthly_price, status, expires_at)
          VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
@@ -735,10 +773,24 @@ panelRouter.put('/account', async (req, res) => {
       res.status(400).json({ error: 'Current password is incorrect.' });
       return;
     }
-    await req.db.execute('UPDATE users SET password_hash = ? WHERE id = ?', [
-      hashPassword(d.new_password),
-      req.user!.id,
-    ]);
+    await req.db.transaction(async (tx) => {
+      await tx.execute('UPDATE users SET password_hash = ? WHERE id = ?', [
+        hashPassword(d.new_password!),
+        req.user!.id,
+      ]);
+      await tx.execute('DELETE FROM sessions WHERE user_id = ? AND id != ?', [
+        req.user!.id,
+        req.sessionId || '',
+      ]);
+      await logGuard(
+        tx,
+        req.user!.id,
+        'password_changed',
+        'info',
+        'Password updated and other active sessions revoked',
+        getClientIp(req)
+      );
+    });
   }
 
   await req.db.execute(
@@ -771,6 +823,9 @@ panelRouter.put('/account', async (req, res) => {
   );
 
   if (updated?.supabase_uid) {
+    if (d.new_password) {
+      await syncPasswordToSupabase(updated.supabase_uid, d.new_password);
+    }
     await syncProfileUpdateToSupabase(req.db, updated.supabase_uid, {
       username: updated.username,
       email: updated.email,

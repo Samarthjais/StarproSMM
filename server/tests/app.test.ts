@@ -545,10 +545,234 @@ describe('StarproSMM Full Integration Suite', () => {
     });
     assert.equal(resetConfirm.status, 200);
 
+    const oldSessionCheck = await reqJson<{ user: unknown }>(baseUrl, userJar, 'GET', '/api/auth/me');
+    assert.equal(oldSessionCheck.data.user, null);
+
     const relogin = await reqJson(baseUrl, new CookieJar(), 'POST', '/api/auth/login', {
       identifier: 'creator1',
       password: 'NewSecurePass!999',
     });
     assert.equal(relogin.status, 200);
   });
+
+  it('rejects invalid numeric IDs with 400 across panel, admin, and API v2 routes', async () => {
+    const badPanelTicket = await reqJson(baseUrl, secondUserJar, 'GET', '/api/panel/tickets/notanumber');
+    assert.equal(badPanelTicket.status, 400);
+
+    const badPanelTask = await reqJson(baseUrl, secondUserJar, 'POST', '/api/panel/orders/abc/task', {
+      task_type: 'cancel',
+    });
+    assert.equal(badPanelTask.status, 400);
+
+    const badAdminOrder = await reqJson(baseUrl, adminJar, 'PUT', '/api/admin/orders/abc', {
+      status: 'completed',
+    });
+    assert.equal(badAdminOrder.status, 400);
+
+    const overflowAdminUser = await reqJson(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/admin/users/999999999999/balance',
+      { amount: 5, type: 'credit' }
+    );
+    assert.equal(overflowAdminUser.status, 400);
+
+    const badV2Status = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'status',
+      order: 'abc',
+    });
+    assert.equal(badV2Status.status, 400);
+  });
+
+  it('caps cumulative refunds on partial -> canceled transitions and reports net revenue accurately', async () => {
+    // Capture creator2 current balance before placing a fresh $1.85 order
+    const beforeMe = await reqJson<{ user: { balance: number } }>(
+      baseUrl,
+      secondUserJar,
+      'GET',
+      '/api/auth/me'
+    );
+    const startBal = beforeMe.data.user.balance;
+
+    const placed = await reqJson<{ orderId: number; charge: number }>(
+      baseUrl,
+      secondUserJar,
+      'POST',
+      '/api/panel/orders',
+      {
+        service_id: 1,
+        link: 'https://instagram.com/partial_cancel_cap_test',
+        quantity: 1000,
+      }
+    );
+    assert.equal(placed.status, 201);
+    assert.equal(placed.data.charge, 1.85);
+
+    // 1. Admin marks order partial with 400 remains -> refunds 40% ($0.74)
+    const partialRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/orders/${placed.data.orderId}`,
+      { status: 'partial', remains: 400 }
+    );
+    assert.equal(partialRes.status, 200);
+
+    const midMe = await reqJson<{ user: { balance: number } }>(
+      baseUrl,
+      secondUserJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(Number((midMe.data.user.balance - (startBal - 1.85)).toFixed(4)), 0.74);
+
+    // 2. Admin then cancels the same order -> should only refund the remaining $1.11, returning balance to startBal
+    const cancelRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/orders/${placed.data.orderId}`,
+      { status: 'canceled' }
+    );
+    assert.equal(cancelRes.status, 200);
+
+    const endMe = await reqJson<{ user: { balance: number } }>(
+      baseUrl,
+      secondUserJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(Number(endMe.data.user.balance.toFixed(4)), Number(startBal.toFixed(4)));
+
+    // 3. Re-canceling or switching to refunded must refund $0
+    const repeatRes = await reqJson(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/orders/${placed.data.orderId}`,
+      { status: 'refunded' }
+    );
+    assert.equal(repeatRes.status, 200);
+    const afterRepeatMe = await reqJson<{ user: { balance: number } }>(
+      baseUrl,
+      secondUserJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(Number(afterRepeatMe.data.user.balance.toFixed(4)), Number(startBal.toFixed(4)));
+
+    // 4. Reports net revenue matches SUM(charge - refunded_amount) for non-canceled/non-refunded orders
+    const reports = await reqJson<{ kpis: { total_revenue: number } }>(
+      baseUrl,
+      adminJar,
+      'GET',
+      '/api/admin/reports'
+    );
+    assert.equal(reports.status, 200);
+    const expectedRow = await db.queryOne<{ rev: number }>(
+      `SELECT COALESCE(SUM(CASE WHEN (charge - COALESCE(refunded_amount, 0)) > 0 THEN (charge - COALESCE(refunded_amount, 0)) ELSE 0 END), 0) AS rev
+       FROM orders WHERE status NOT IN ('canceled', 'refunded')`
+    );
+    assert.equal(
+      Number(reports.data.kpis.total_revenue.toFixed(4)),
+      Number(Number(expectedRow?.rev || 0).toFixed(4))
+    );
+  });
+
+  it('enforces API v2 refill/cancel status, eligibility, and duplicate task guards', async () => {
+    const v2Order = await reqJson<{ order: number }>(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'add',
+      service: 1,
+      link: 'https://instagram.com/v2_task_guard',
+      quantity: 100,
+    });
+    assert.equal(v2Order.status, 200);
+
+    // Pending order cannot be refilled
+    const refillPending = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'refill',
+      order: v2Order.data.order,
+    });
+    assert.equal(refillPending.status, 400);
+
+    // Cancel succeeds once, duplicate cancel is rejected with 409
+    const cancelFirst = await reqJson<{ cancel: number }>(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'cancel',
+      order: v2Order.data.order,
+    });
+    assert.equal(cancelFirst.status, 200);
+    assert.ok(cancelFirst.data.cancel > 0);
+
+    const cancelDup = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'cancel',
+      order: v2Order.data.order,
+    });
+    assert.equal(cancelDup.status, 409);
+
+    // Completed order on service 1 (refill_enabled=1) allows refill once, then rejects duplicate with 409
+    await reqJson(baseUrl, adminJar, 'PUT', `/api/admin/orders/${v2Order.data.order}`, {
+      status: 'completed',
+    });
+    const refillCompleted = await reqJson<{ refill: number }>(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'refill',
+      order: v2Order.data.order,
+    });
+    assert.equal(refillCompleted.status, 200);
+
+    const refillDup = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'refill',
+      order: v2Order.data.order,
+    });
+    assert.equal(refillDup.status, 409);
+  });
+
+  it('revokes other active sessions when updating password via account settings', async () => {
+    const primaryJar = new CookieJar();
+    const otherJar = new CookieJar();
+
+    const login1 = await reqJson(baseUrl, primaryJar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'NewSecurePass!999',
+    });
+    assert.equal(login1.status, 200);
+
+    const login2 = await reqJson(baseUrl, otherJar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'NewSecurePass!999',
+    });
+    assert.equal(login2.status, 200);
+
+    const updatePass = await reqJson(baseUrl, primaryJar, 'PUT', '/api/panel/account', {
+      current_password: 'NewSecurePass!999',
+      new_password: 'UpdatedPass!2026',
+    });
+    assert.equal(updatePass.status, 200);
+
+    // Primary acting session stays signed in
+    const primaryMe = await reqJson<{ user: { username: string } | null }>(
+      baseUrl,
+      primaryJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(primaryMe.data.user?.username, 'creator1');
+
+    // Other active session has been revoked
+    const otherMe = await reqJson<{ user: { username: string } | null }>(
+      baseUrl,
+      otherJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(otherMe.data.user, null);
+  });
 });
+

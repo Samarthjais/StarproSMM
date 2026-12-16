@@ -7,6 +7,7 @@ import {
 } from '../services/orderService.js';
 import { isModuleEnabled } from '../services/settings.js';
 import { logActivity } from '../services/audit.js';
+import { parsePositiveIntId } from '../utils/validation.js';
 
 export const smmApiV2Router = Router();
 
@@ -152,7 +153,11 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const orderId = Number(input.order);
+    const orderId = parsePositiveIntId(input.order);
+    if (!orderId) {
+      res.status(400).json({ error: 'Incorrect order ID' });
+      return;
+    }
     const row = await req.db.queryOne<{
       id: number;
       charge: number;
@@ -179,13 +184,44 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
   }
 
   if (action === 'refill' || action === 'cancel') {
-    const orderId = Number(input.order);
-    const order = await req.db.queryOne<{ id: number }>(
-      'SELECT id FROM orders WHERE id = ? AND user_id = ?',
+    const orderId = parsePositiveIntId(input.order);
+    if (!orderId) {
+      res.status(400).json({ error: 'Incorrect order ID' });
+      return;
+    }
+    const order = await req.db.queryOne<{
+      id: number;
+      status: string;
+      refill_enabled: number;
+      cancel_enabled: number;
+    }>(
+      `SELECT o.id, o.status, s.refill_enabled, s.cancel_enabled
+       FROM orders o
+       JOIN services s ON s.id = o.service_id
+       WHERE o.id = ? AND o.user_id = ?`,
       [orderId, user.id]
     );
     if (!order) {
       res.status(404).json({ error: 'Incorrect order ID' });
+      return;
+    }
+    if (action === 'refill' && (!order.refill_enabled || order.status !== 'completed')) {
+      res.status(400).json({ error: 'Refill is only available on completed refill-enabled orders.' });
+      return;
+    }
+    if (
+      action === 'cancel' &&
+      (!order.cancel_enabled || !['pending', 'processing', 'in_progress'].includes(order.status))
+    ) {
+      res.status(400).json({ error: 'Cancel request is not available for this order.' });
+      return;
+    }
+    const existing = await req.db.queryOne(
+      "SELECT id FROM order_tasks WHERE order_id = ? AND task_type = ? AND status = 'pending'",
+      [orderId, action]
+    );
+    if (existing) {
+      res.status(409).json({ error: `A ${action} request is already pending for this order.` });
       return;
     }
     const ins = await req.db.execute(

@@ -22,7 +22,11 @@ import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
 import { logActivity, logGuard } from '../services/audit.js';
 import { sendMail } from '../services/mail.js';
 import { nowSqlStr, offsetHoursSqlStr } from '../db/adapter.js';
-import { linkSupabaseOnLogin, syncSignupToSupabase } from '../services/supabaseClient.js';
+import {
+  linkSupabaseOnLogin,
+  syncPasswordToSupabase,
+  syncSignupToSupabase,
+} from '../services/supabaseClient.js';
 
 export const authRouter = Router();
 
@@ -31,7 +35,7 @@ const authLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: () => config.nodeEnv === 'test',
+  skip: () => process.env.NODE_ENV === 'test' || config.nodeEnv === 'test',
   message: { error: 'Too many authentication attempts. Please try again later.' },
 });
 
@@ -137,16 +141,6 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
   const emailVerified = settings.email_verification_required === '1' ? 0 : 1;
   const userReferralCode = generateReferralCode(username);
 
-  const supabaseSync = await syncSignupToSupabase(req.db, {
-    email,
-    password,
-    username,
-    first_name,
-    last_name,
-    phone,
-    referral_code: userReferralCode,
-  });
-
   const userId = await req.db.transaction(async (tx) => {
     const insertRes = await tx.execute(
       `INSERT INTO users (
@@ -166,7 +160,7 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
         userReferralCode,
         referrerId,
         emailVerified,
-        supabaseSync.supabaseUid,
+        null,
         now,
         ip,
       ]
@@ -175,6 +169,23 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
     await logActivity(tx, id, 'signup', `Registered user ${username}`, ip);
     return id;
   });
+
+  const supabaseSync = await syncSignupToSupabase(req.db, {
+    email,
+    password,
+    username,
+    first_name,
+    last_name,
+    phone,
+    referral_code: userReferralCode,
+  });
+
+  if (supabaseSync.supabaseUid) {
+    await req.db.execute('UPDATE users SET supabase_uid = ? WHERE id = ?', [
+      supabaseSync.supabaseUid,
+      userId,
+    ]);
+  }
 
   const row = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [userId]))!;
   const csrfToken = await createSessionCookies(req, res, userId);
@@ -321,6 +332,11 @@ authRouter.post('/reset-password/confirm', authLimiter, async (req, res) => {
     return;
   }
 
+  const targetUser = await req.db.queryOne<{ supabase_uid: string | null }>(
+    'SELECT supabase_uid FROM users WHERE id = ?',
+    [resetRow.user_id]
+  );
+
   await req.db.transaction(async (tx) => {
     await tx.execute('UPDATE users SET password_hash = ? WHERE id = ?', [
       hashPassword(parsed.data.password),
@@ -340,6 +356,8 @@ authRouter.post('/reset-password/confirm', authLimiter, async (req, res) => {
       getClientIp(req)
     );
   });
+
+  await syncPasswordToSupabase(targetUser?.supabase_uid, parsed.data.password);
 
   res.json({ ok: true });
 });

@@ -56,23 +56,30 @@ export function NewOrderPage() {
     void Promise.all([
       apiFetch<{ categories: Category[]; services: Service[] }>('/api/panel/services'),
       apiFetch<{ stats: typeof stats }>('/api/panel/overview'),
-    ]).then(([svcData, ovData]) => {
-      setCategories(svcData.categories);
-      setServices(svcData.services);
-      setStats(ovData.stats);
+    ])
+      .then(([svcData, ovData]) => {
+        setCategories(svcData.categories);
+        setServices(svcData.services);
+        setStats(ovData.stats);
 
-      const initialSvc =
-        svcData.services.find((s) => s.id === preselectId) || svcData.services[0];
-      if (initialSvc) {
-        setCatId(initialSvc.category_id);
-        setServiceId(initialSvc.id);
-        setQuantity(initialSvc.min_qty);
-        setSubMin(initialSvc.min_qty);
-        setSubMax(Math.min(initialSvc.max_qty, initialSvc.min_qty * 2));
-      } else if (svcData.categories[0]) {
-        setCatId(svcData.categories[0].id);
-      }
-    });
+        const initialSvc =
+          svcData.services.find((s) => s.id === preselectId) || svcData.services[0];
+        if (initialSvc) {
+          setCatId(initialSvc.category_id);
+          setServiceId(initialSvc.id);
+          setQuantity(initialSvc.min_qty);
+          setSubMin(initialSvc.min_qty);
+          setSubMax(Math.min(initialSvc.max_qty, initialSvc.min_qty * 2));
+        } else if (svcData.categories[0]) {
+          setCatId(svcData.categories[0].id);
+        }
+      })
+      .catch((err) => {
+        setFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Unable to load services.',
+        });
+      });
   }, [preselectId]);
 
   const catServices = useMemo(
@@ -90,6 +97,8 @@ export function NewOrderPage() {
       const first = catServices[0];
       setServiceId(first.id);
       setQuantity(first.min_qty);
+      setSubMin(first.min_qty);
+      setSubMax(Math.min(first.max_qty, first.min_qty * 2));
       setIsDripfeed(false);
     }
   }, [catServices, serviceId]);
@@ -140,7 +149,12 @@ export function NewOrderPage() {
       });
       setLink('');
       setComments('');
-      await refreshAll();
+      setSubUsername('');
+      const [, ovData] = await Promise.all([
+        refreshAll(),
+        apiFetch<{ stats: typeof stats }>('/api/panel/overview'),
+      ]);
+      setStats(ovData.stats);
     } catch (err) {
       setFeedback({
         type: 'err',
@@ -214,8 +228,13 @@ export function NewOrderPage() {
                 onChange={(e) => {
                   const next = services.find((s) => s.id === Number(e.target.value));
                   setServiceId(Number(e.target.value));
-                  if (next) setQuantity(next.min_qty);
+                  if (next) {
+                    setQuantity(next.min_qty);
+                    setSubMin(next.min_qty);
+                    setSubMax(Math.min(next.max_qty, next.min_qty * 2));
+                  }
                   setIsDripfeed(false);
+                  setFeedback(null);
                 }}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
               >
@@ -444,10 +463,12 @@ export function MassOrderPage() {
   const [results, setResults] = useState<
     Array<{ line: number; ok: boolean; orderId?: number; charge?: number; error?: string }>
   >([]);
+  const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setError('');
     setSubmitting(true);
     try {
       const res = await apiFetch<{ results: typeof results }>('/api/panel/mass-order', {
@@ -456,6 +477,8 @@ export function MassOrderPage() {
       });
       setResults(res.results);
       await refreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to process mass order.');
     } finally {
       setSubmitting(false);
     }
@@ -469,6 +492,11 @@ export function MassOrderPage() {
           Enter one order per line using format: <code>service_id | link | quantity</code>
         </p>
       </div>
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
       <form
         onSubmit={handleSubmit}
         className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4"
@@ -516,13 +544,17 @@ export function OrdersListPage({ mode }: { mode: 'all' | 'dripfeed' | 'subscript
   const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
   const [status, setStatus] = useState('all');
   const [q, setQ] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function loadOrders() {
-    const res = await apiFetch<{ orders: Array<Record<string, unknown>> }>(
-      `/api/panel/orders?mode=${mode}&status=${status}&q=${encodeURIComponent(q)}`
-    );
-    setOrders(res.orders);
+    try {
+      const res = await apiFetch<{ orders: Array<Record<string, unknown>> }>(
+        `/api/panel/orders?mode=${mode}&status=${status}&q=${encodeURIComponent(q)}`
+      );
+      setOrders(res.orders);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load orders.' });
+    }
   }
 
   useEffect(() => {
@@ -530,15 +562,15 @@ export function OrdersListPage({ mode }: { mode: 'all' | 'dripfeed' | 'subscript
   }, [mode, status]);
 
   async function requestTask(orderId: number, taskType: 'refill' | 'cancel') {
-    setMsg('');
+    setMsg(null);
     try {
       await apiFetch(`/api/panel/orders/${orderId}/task`, {
         method: 'POST',
         body: JSON.stringify({ task_type: taskType }),
       });
-      setMsg(`${taskType.toUpperCase()} request submitted for Order #${orderId}.`);
+      setMsg({ ok: true, text: `${taskType.toUpperCase()} request submitted for Order #${orderId}.` });
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Unable to submit task.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to submit task.' });
     }
   }
 
@@ -592,8 +624,14 @@ export function OrdersListPage({ mode }: { mode: 'all' | 'dripfeed' | 'subscript
       </div>
 
       {msg && (
-        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-300">
-          {msg}
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs ${
+            msg.ok
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+          }`}
+        >
+          {msg.text}
         </div>
       )}
 

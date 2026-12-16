@@ -91,7 +91,7 @@ export function createApp(db: DbClient, options: CreateAppOptions = {}): express
       max: 240,
       standardHeaders: true,
       legacyHeaders: false,
-      skip: () => config.nodeEnv === 'test',
+      skip: () => process.env.NODE_ENV === 'test' || config.nodeEnv === 'test',
     })
   );
 

@@ -14,7 +14,8 @@ export function LandingLoginPage() {
   const [submitting, setSubmitting] = useState(false);
 
   if (user) {
-    return <Navigate to="/new-order" replace />;
+    const dest = user.role === 'superadmin' || user.role === 'staff' ? '/admin' : '/new-order';
+    return <Navigate to={dest} replace />;
   }
 
   async function handleLogin(e: React.FormEvent) {

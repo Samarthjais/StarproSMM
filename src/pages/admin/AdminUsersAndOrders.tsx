@@ -12,12 +12,15 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
+import { useApp } from '@/context/AppContext';
 import { ADMIN_PERMISSIONS, type SafeUser } from '@shared/types';
 
 export function AdminUsersTab() {
+  const { user: currentUser } = useApp();
+  const isSuperAdmin = currentUser?.role === 'superadmin';
   const [users, setUsers] = useState<SafeUser[]>([]);
   const [q, setQ] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [newForm, setNewForm] = useState({
     username: '',
     email: '',
@@ -27,13 +30,18 @@ export function AdminUsersTab() {
     balance: '0',
   });
   const [editing, setEditing] = useState<SafeUser | null>(null);
+  const [editPassword, setEditPassword] = useState('');
   const [balDelta, setBalDelta] = useState({ userId: 0, amount: '', type: 'credit', note: '' });
 
   async function load() {
-    const res = await apiFetch<{ users: SafeUser[] }>(
-      `/api/admin/users?q=${encodeURIComponent(q)}`
-    );
-    setUsers(res.users);
+    try {
+      const res = await apiFetch<{ users: SafeUser[] }>(
+        `/api/admin/users?q=${encodeURIComponent(q)}`
+      );
+      setUsers(res.users);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load users.' });
+    }
   }
 
   useEffect(() => {
@@ -42,23 +50,27 @@ export function AdminUsersTab() {
 
   async function createUser(e: React.FormEvent) {
     e.preventDefault();
-    setMsg('');
+    setMsg(null);
     try {
       await apiFetch('/api/admin/users', {
         method: 'POST',
-        body: JSON.stringify({ ...newForm, balance: Number(newForm.balance || 0) }),
+        body: JSON.stringify({
+          ...newForm,
+          role: isSuperAdmin ? newForm.role : 'user',
+          balance: Number(newForm.balance || 0),
+        }),
       });
       setNewForm({ username: '', email: '', phone: '', password: '', role: 'user', balance: '0' });
-      setMsg('User created.');
+      setMsg({ ok: true, text: 'User created.' });
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Failed to create user.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to create user.' });
     }
   }
 
   async function adjustBalance(e: React.FormEvent) {
     e.preventDefault();
-    setMsg('');
+    setMsg(null);
     try {
       await apiFetch(`/api/admin/users/${balDelta.userId}/balance`, {
         method: 'POST',
@@ -69,45 +81,69 @@ export function AdminUsersTab() {
         }),
       });
       setBalDelta({ userId: 0, amount: '', type: 'credit', note: '' });
-      setMsg('Balance adjusted.');
+      setMsg({ ok: true, text: 'Balance adjusted.' });
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Adjustment failed.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Adjustment failed.' });
     }
   }
 
   async function saveRoleEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editing) return;
-    await apiFetch(`/api/admin/users/${editing.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        role: editing.role,
-        status: editing.status,
-        permissions: editing.permissions,
-      }),
-    });
-    setEditing(null);
-    setMsg('User updated.');
-    await load();
+    setMsg(null);
+    try {
+      await apiFetch(`/api/admin/users/${editing.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          role: editing.role,
+          status: editing.status,
+          permissions: editing.permissions,
+          ...(editPassword ? { new_password: editPassword } : {}),
+        }),
+      });
+      setEditing(null);
+      setEditPassword('');
+      setMsg({
+        ok: true,
+        text: editPassword
+          ? 'User updated and other active sessions signed out.'
+          : 'User updated.',
+      });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update user.' });
+    }
   }
 
   return (
     <div className="space-y-6">
-      {msg && <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-300">{msg}</div>}
+      {msg && (
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            msg.ok
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
 
       <div className="grid lg:grid-cols-2 gap-4">
         <form onSubmit={createUser} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm flex items-center gap-1.5"><Plus className="h-4 w-4" /> Create User / Staff</div>
+          <div className="font-semibold text-sm flex items-center gap-1.5">
+            <Plus className="h-4 w-4" /> {isSuperAdmin ? 'Create User / Staff' : 'Create User'}
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <input required placeholder="Username" value={newForm.username} onChange={(e) => setNewForm({ ...newForm, username: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <input required type="email" placeholder="Email" value={newForm.email} onChange={(e) => setNewForm({ ...newForm, email: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <input placeholder="Phone / WhatsApp (optional)" value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
             <input required type="password" minLength={8} placeholder="Password (8+ chars)" value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <select value={newForm.role} onChange={(e) => setNewForm({ ...newForm, role: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+            <select value={isSuperAdmin ? newForm.role : 'user'} onChange={(e) => setNewForm({ ...newForm, role: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
               <option value="user">User</option>
-              <option value="staff">Staff</option>
-              <option value="superadmin">Superadmin</option>
+              {isSuperAdmin && <option value="staff">Staff</option>}
+              {isSuperAdmin && <option value="superadmin">Superadmin</option>}
             </select>
             <input type="number" step="0.01" min="0" placeholder="Initial Balance ($)" value={newForm.balance} onChange={(e) => setNewForm({ ...newForm, balance: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
           </div>
@@ -134,19 +170,41 @@ export function AdminUsersTab() {
 
       {editing && (
         <form onSubmit={saveRoleEdit} className="rounded-2xl border border-indigo-500/40 bg-slate-900 p-4 space-y-3 text-xs">
-          <div className="font-bold text-sm">Edit Role & Permissions: {editing.username}</div>
-          <div className="flex flex-wrap gap-3">
-            <select value={editing.role} onChange={(e) => setEditing({ ...editing, role: e.target.value as SafeUser['role'] })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
-              <option value="user">user</option>
-              <option value="staff">staff</option>
-              <option value="superadmin">superadmin</option>
-            </select>
-            <select value={editing.status} onChange={(e) => setEditing({ ...editing, status: e.target.value as SafeUser['status'] })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
-              <option value="active">active</option>
-              <option value="suspended">suspended</option>
-            </select>
+          <div className="font-bold text-sm">Edit Account: {editing.username}</div>
+          <div className="grid sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">Role</label>
+              <select
+                value={editing.role}
+                disabled={!isSuperAdmin}
+                onChange={(e) => setEditing({ ...editing, role: e.target.value as SafeUser['role'] })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 disabled:opacity-60"
+              >
+                <option value="user">user</option>
+                {isSuperAdmin && <option value="staff">staff</option>}
+                {isSuperAdmin && <option value="superadmin">superadmin</option>}
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Status</label>
+              <select value={editing.status} onChange={(e) => setEditing({ ...editing, status: e.target.value as SafeUser['status'] })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <option value="active">active</option>
+                <option value="suspended">suspended</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Reset Password (optional)</label>
+              <input
+                type="password"
+                minLength={8}
+                placeholder="New password (8+ chars)"
+                value={editPassword}
+                onChange={(e) => setEditPassword(e.target.value)}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              />
+            </div>
           </div>
-          {editing.role === 'staff' && (
+          {isSuperAdmin && editing.role === 'staff' && (
             <div className="flex flex-wrap gap-3 pt-1">
               {ADMIN_PERMISSIONS.map((perm) => (
                 <label key={perm} className="flex items-center gap-1.5">
@@ -167,7 +225,16 @@ export function AdminUsersTab() {
           )}
           <div className="flex gap-2">
             <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save</button>
-            <button type="button" onClick={() => setEditing(null)} className="rounded-xl border border-slate-700 px-4 py-1.5">Cancel</button>
+            <button
+              type="button"
+              onClick={() => {
+                setEditing(null);
+                setEditPassword('');
+              }}
+              className="rounded-xl border border-slate-700 px-4 py-1.5"
+            >
+              Cancel
+            </button>
           </div>
         </form>
       )}
@@ -215,9 +282,20 @@ export function AdminUsersTab() {
                 <td className="p-3">${u.spent.toFixed(2)}</td>
                 <td className="p-3"><StatusBadge status={u.status} /></td>
                 <td className="p-3">
-                  <button type="button" onClick={() => setEditing(u)} className="rounded-lg border border-slate-700 px-2.5 py-1 hover:bg-slate-800">
-                    Manage
-                  </button>
+                  {isSuperAdmin || u.role === 'user' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditing(u);
+                        setEditPassword('');
+                      }}
+                      className="rounded-lg border border-slate-700 px-2.5 py-1 hover:bg-slate-800"
+                    >
+                      Manage
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">Superadmin only</span>
+                  )}
                 </td>
               </tr>
             ))}
@@ -233,6 +311,7 @@ export function AdminServicesTab() {
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
   const [catName, setCatName] = useState('');
   const [providers, setProviders] = useState<Array<Record<string, unknown>>>([]);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [svcForm, setSvcForm] = useState({
     category_id: 0,
     provider_id: '',
@@ -250,16 +329,20 @@ export function AdminServicesTab() {
   });
 
   async function load() {
-    const [c, s, p] = await Promise.all([
-      apiFetch<{ categories: typeof categories }>('/api/admin/categories'),
-      apiFetch<{ services: typeof services }>('/api/admin/services'),
-      apiFetch<{ providers: typeof providers }>('/api/admin/providers').catch(() => ({ providers: [] })),
-    ]);
-    setCategories(c.categories);
-    setServices(s.services);
-    setProviders(p.providers);
-    if (c.categories[0] && svcForm.category_id === 0) {
-      setSvcForm((prev) => ({ ...prev, category_id: Number(c.categories[0].id) }));
+    try {
+      const [c, s, p] = await Promise.all([
+        apiFetch<{ categories: typeof categories }>('/api/admin/categories'),
+        apiFetch<{ services: typeof services }>('/api/admin/services'),
+        apiFetch<{ providers: typeof providers }>('/api/admin/providers').catch(() => ({ providers: [] })),
+      ]);
+      setCategories(c.categories);
+      setServices(s.services);
+      setProviders(p.providers);
+      if (c.categories[0] && svcForm.category_id === 0) {
+        setSvcForm((prev) => ({ ...prev, category_id: Number(c.categories[0].id) }));
+      }
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to load services.' });
     }
   }
 
@@ -269,44 +352,78 @@ export function AdminServicesTab() {
 
   async function addCategory(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/admin/categories', { method: 'POST', body: JSON.stringify({ name: catName }) });
-    setCatName('');
-    await load();
+    setFeedback(null);
+    try {
+      await apiFetch('/api/admin/categories', { method: 'POST', body: JSON.stringify({ name: catName }) });
+      setCatName('');
+      setFeedback({ ok: true, text: 'Category created.' });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to create category.' });
+    }
   }
 
   async function addService(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/admin/services', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...svcForm,
-        provider_id: svcForm.provider_id ? Number(svcForm.provider_id) : null,
-        provider_service_id: svcForm.provider_service_id.trim() || null,
-        provider_rate: Number(svcForm.provider_rate || 0),
-        rate_per_1000: Number(svcForm.rate_per_1000),
-        min_qty: Number(svcForm.min_qty),
-        max_qty: Number(svcForm.max_qty),
-      }),
-    });
-    setSvcForm((prev) => ({ ...prev, name: '', description: '', provider_service_id: '' }));
-    await load();
+    setFeedback(null);
+    try {
+      await apiFetch('/api/admin/services', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...svcForm,
+          provider_id: svcForm.provider_id ? Number(svcForm.provider_id) : null,
+          provider_service_id: svcForm.provider_service_id.trim() || null,
+          provider_rate: Number(svcForm.provider_rate || 0),
+          rate_per_1000: Number(svcForm.rate_per_1000),
+          min_qty: Number(svcForm.min_qty),
+          max_qty: Number(svcForm.max_qty),
+        }),
+      });
+      setSvcForm((prev) => ({ ...prev, name: '', description: '', provider_service_id: '' }));
+      setFeedback({ ok: true, text: 'Service created.' });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to create service.' });
+    }
   }
 
   async function toggleService(id: number, active: boolean) {
-    await apiFetch(`/api/admin/services/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ is_active: !active }),
-    });
-    await load();
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/admin/services/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: !active }),
+      });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to update service.' });
+    }
   }
 
   async function deleteService(id: number) {
-    await apiFetch(`/api/admin/services/${id}`, { method: 'DELETE' });
-    await load();
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/admin/services/${id}`, { method: 'DELETE' });
+      setFeedback({ ok: true, text: `Service #${id} deleted.` });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to delete service.' });
+    }
   }
 
   return (
     <div className="space-y-6">
+      {feedback && (
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            feedback.ok
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
       <div className="grid lg:grid-cols-12 gap-4">
         <form onSubmit={addCategory} className="lg:col-span-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
           <div className="font-semibold text-sm">Add Category</div>
@@ -465,14 +582,18 @@ export function AdminProvidersTab() {
   const [importing, setImporting] = useState(false);
 
   async function load() {
-    const [pRes, cRes] = await Promise.all([
-      apiFetch<{ providers: typeof providers }>('/api/admin/providers'),
-      apiFetch<{ categories: Array<{ id: number; name: string }> }>('/api/admin/categories').catch(
-        () => ({ categories: [] })
-      ),
-    ]);
-    setProviders(pRes.providers);
-    setCategories(cRes.categories);
+    try {
+      const [pRes, cRes] = await Promise.all([
+        apiFetch<{ providers: typeof providers }>('/api/admin/providers'),
+        apiFetch<{ categories: Array<{ id: number; name: string }> }>('/api/admin/categories').catch(
+          () => ({ categories: [] })
+        ),
+      ]);
+      setProviders(pRes.providers);
+      setCategories(cRes.categories);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load providers.');
+    }
   }
 
   useEffect(() => {
@@ -867,9 +988,16 @@ export function AdminProvidersTab() {
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/admin/providers/${id}`, { method: 'DELETE' });
-                          if (browseProvider?.id === id) setBrowseProvider(null);
-                          await load();
+                          setError('');
+                          setMsg('');
+                          try {
+                            await apiFetch(`/api/admin/providers/${id}`, { method: 'DELETE' });
+                            if (browseProvider?.id === id) setBrowseProvider(null);
+                            setMsg(`Provider "${name}" deleted.`);
+                            await load();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Unable to delete provider.');
+                          }
                         }}
                         className="rounded-lg border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
                         title="Delete Provider"
@@ -1071,16 +1199,27 @@ export function AdminOrdersTab() {
   const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
   const [tasks, setTasks] = useState<Array<Record<string, unknown>>>([]);
   const [status, setStatus] = useState('all');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [editOrder, setEditOrder] = useState<{
+    id: number;
+    status: string;
+    start_count: string;
+    remains: string;
+    quantity: number;
+  } | null>(null);
 
   async function load() {
-    const [o, t] = await Promise.all([
-      apiFetch<{ orders: typeof orders }>(`/api/admin/orders?status=${status}`),
-      apiFetch<{ tasks: typeof tasks }>('/api/admin/tasks'),
-    ]);
-    setOrders(o.orders);
-    setTasks(t.tasks);
+    try {
+      const [o, t] = await Promise.all([
+        apiFetch<{ orders: typeof orders }>(`/api/admin/orders?status=${status}`),
+        apiFetch<{ tasks: typeof tasks }>('/api/admin/tasks'),
+      ]);
+      setOrders(o.orders);
+      setTasks(t.tasks);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load orders.' });
+    }
   }
 
   useEffect(() => {
@@ -1088,16 +1227,43 @@ export function AdminOrdersTab() {
   }, [status]);
 
   async function setOrderStatus(id: number, nextStatus: string) {
-    await apiFetch(`/api/admin/orders/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ status: nextStatus }),
-    });
-    await load();
+    setMsg(null);
+    try {
+      await apiFetch(`/api/admin/orders/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setMsg({ ok: true, text: `Order #${id} marked ${nextStatus}.` });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update order.' });
+    }
+  }
+
+  async function saveOrderDetails(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editOrder) return;
+    setMsg(null);
+    try {
+      await apiFetch(`/api/admin/orders/${editOrder.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          status: editOrder.status,
+          start_count: Number(editOrder.start_count || 0),
+          remains: Number(editOrder.remains || 0),
+        }),
+      });
+      setMsg({ ok: true, text: `Order #${editOrder.id} updated.` });
+      setEditOrder(null);
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to save order changes.' });
+    }
   }
 
   async function syncAllOrders() {
     setSyncing(true);
-    setMsg('');
+    setMsg(null);
     try {
       const res = await apiFetch<{
         checked: number;
@@ -1105,60 +1271,72 @@ export function AdminOrdersTab() {
         refunded: number;
         errors: string[];
       }>('/api/admin/orders/sync-all', { method: 'POST' });
-      setMsg(
-        `Synced ${res.checked} active provider orders: ${res.updated} updated, ${res.refunded} refunded.${
+      setMsg({
+        ok: true,
+        text: `Synced ${res.checked} active provider orders: ${res.updated} updated, ${res.refunded} refunded.${
           res.errors.length ? ` Warnings: ${res.errors.slice(0, 2).join('; ')}` : ''
-        }`
-      );
+        }`,
+      });
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Sync failed.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Sync failed.' });
     } finally {
       setSyncing(false);
     }
   }
 
   async function syncSingleOrder(id: number) {
-    setMsg('');
+    setMsg(null);
     try {
       const res = await apiFetch<{ checked: number; updated: number; refunded: number }>(
         `/api/admin/orders/${id}/sync`,
         { method: 'POST' }
       );
-      setMsg(`Order #${id} synced (${res.updated ? 'status updated' : 'no change'}).`);
+      setMsg({ ok: true, text: `Order #${id} synced (${res.updated ? 'status updated' : 'no change'}).` });
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Order sync failed.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Order sync failed.' });
     }
   }
 
   async function resendOrder(id: number) {
-    setMsg('');
+    setMsg(null);
     try {
       const res = await apiFetch<{ providerOrderId?: string }>(`/api/admin/orders/${id}/resend`, {
         method: 'POST',
       });
-      setMsg(`Order #${id} dispatched to provider (Remote #${res.providerOrderId}).`);
+      setMsg({ ok: true, text: `Order #${id} dispatched to provider (Remote #${res.providerOrderId}).` });
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Failed to dispatch order.');
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to dispatch order.' });
     }
   }
 
   async function setTaskStatus(id: number, nextStatus: string) {
-    const res = await apiFetch<{ note?: string | null }>(`/api/admin/tasks/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({ status: nextStatus }),
-    });
-    if (res.note) setMsg(res.note);
-    await load();
+    setMsg(null);
+    try {
+      const res = await apiFetch<{ note?: string | null }>(`/api/admin/tasks/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setMsg({ ok: true, text: res.note || `Task #${id} marked ${nextStatus}.` });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update task.' });
+    }
   }
 
   return (
     <div className="space-y-6">
       {msg && (
-        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-300">
-          {msg}
+        <div
+          className={`rounded-xl border p-3 text-xs ${
+            msg.ok
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+          }`}
+        >
+          {msg.text}
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1249,19 +1427,37 @@ export function AdminOrdersTab() {
                     <StatusBadge status={String(o.status)} />
                   </td>
                   <td className="p-3">
-                    <select
-                      value={String(o.status)}
-                      onChange={(e) => void setOrderStatus(orderId, e.target.value)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
-                    >
-                      {['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map(
-                        (s) => (
-                          <option key={s} value={s}>
-                            {s}
-                          </option>
-                        )
-                      )}
-                    </select>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={String(o.status)}
+                        onChange={(e) => void setOrderStatus(orderId, e.target.value)}
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
+                      >
+                        {['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map(
+                          (s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          )
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditOrder({
+                            id: orderId,
+                            status: String(o.status),
+                            start_count: String(o.start_count ?? 0),
+                            remains: String(o.remains ?? 0),
+                            quantity: Number(o.quantity ?? 0),
+                          })
+                        }
+                        title="Edit Counts & Remains"
+                        className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -1269,6 +1465,58 @@ export function AdminOrdersTab() {
           </tbody>
         </table>
       </div>
+
+      {editOrder && (
+        <form onSubmit={saveOrderDetails} className="rounded-2xl border border-indigo-500/40 bg-slate-900 p-4 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-sm">
+              Edit Order #{editOrder.id} (Qty: {editOrder.quantity.toLocaleString()})
+            </span>
+            <button type="button" onClick={() => setEditOrder(null)} className="text-slate-400 hover:text-white">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="grid sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">Status</label>
+              <select
+                value={editOrder.status}
+                onChange={(e) => setEditOrder({ ...editOrder, status: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              >
+                {['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Start Count</label>
+              <input
+                type="number"
+                min={0}
+                value={editOrder.start_count}
+                onChange={(e) => setEditOrder({ ...editOrder, start_count: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Remains (max {editOrder.quantity})</label>
+              <input
+                type="number"
+                min={0}
+                max={editOrder.quantity}
+                value={editOrder.remains}
+                onChange={(e) => setEditOrder({ ...editOrder, remains: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              />
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save Order</button>
+            <button type="button" onClick={() => setEditOrder(null)} className="rounded-xl border border-slate-700 px-4 py-1.5">Cancel</button>
+          </div>
+        </form>
+      )}
 
       {tasks.length > 0 && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2">

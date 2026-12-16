@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Search, ShoppingCart, Code2, Copy, Check } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
+import { sanitizeHtml } from '@/utils/sanitizeHtml';
 
 interface ServiceItem {
   id: number;
@@ -32,13 +33,19 @@ export function ServicesPage() {
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [selectedCat, setSelectedCat] = useState<number>(0);
   const [search, setSearch] = useState('');
+  const [error, setError] = useState('');
 
   useEffect(() => {
     const endpoint = user ? '/api/panel/services' : '/api/public/services';
-    void apiFetch<{ categories: CategoryItem[]; services: ServiceItem[] }>(endpoint).then((data) => {
-      setCategories(data.categories);
-      setServices(data.services);
-    });
+    setError('');
+    void apiFetch<{ categories: CategoryItem[]; services: ServiceItem[] }>(endpoint)
+      .then((data) => {
+        setCategories(data.categories);
+        setServices(data.services);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Unable to load services.');
+      });
   }, [user]);
 
   const filtered = services.filter((s) => {
@@ -86,6 +93,12 @@ export function ServicesPage() {
           </select>
         </div>
       </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
         <table className="w-full text-left text-xs sm:text-sm">
@@ -156,13 +169,23 @@ export function ServicesPage() {
 
 export function CmsPage({ slug }: { slug: 'faq' | 'terms' }) {
   const [page, setPage] = useState<{ title: string; content: string } | null>(null);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    void apiFetch<{ page: { title: string; content: string } }>(`/api/public/pages/${slug}`).then(
-      (res) => setPage(res.page)
-    );
+    setPage(null);
+    setError('');
+    void apiFetch<{ page: { title: string; content: string } }>(`/api/public/pages/${slug}`)
+      .then((res) => setPage(res.page))
+      .catch((err) => setError(err instanceof Error ? err.message : 'Page not found.'));
   }, [slug]);
 
+  if (error) {
+    return (
+      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-300">
+        {error}
+      </div>
+    );
+  }
   if (!page) return <div className="py-12 text-center text-slate-400">Loading...</div>;
 
   return (
@@ -170,7 +193,7 @@ export function CmsPage({ slug }: { slug: 'faq' | 'terms' }) {
       <h1 className="text-2xl font-bold">{page.title}</h1>
       <div
         className="prose prose-invert max-w-none text-sm text-slate-300 space-y-3 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:text-white [&_h3]:pt-3 [&_code]:bg-slate-800 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded"
-        dangerouslySetInnerHTML={{ __html: page.content }}
+        dangerouslySetInnerHTML={{ __html: sanitizeHtml(page.content) }}
       />
     </div>
   );
@@ -180,16 +203,24 @@ export function BlogPage() {
   const [posts, setPosts] = useState<
     Array<{ id: number; slug: string; title: string; excerpt: string; created_at: string }>
   >([]);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     void apiFetch<{
       posts: Array<{ id: number; slug: string; title: string; excerpt: string; created_at: string }>;
-    }>('/api/public/blog').then((r) => setPosts(r.posts));
+    }>('/api/public/blog')
+      .then((r) => setPosts(r.posts))
+      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load blog posts.'));
   }, []);
 
   return (
     <div className="space-y-5">
       <h1 className="text-2xl font-bold">Blog & Platform Updates</h1>
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
       <div className="grid sm:grid-cols-2 gap-4">
         {posts.map((p) => (
           <Link
@@ -202,6 +233,9 @@ export function BlogPage() {
             <p className="text-xs text-slate-400">{p.excerpt}</p>
           </Link>
         ))}
+        {!error && posts.length === 0 && (
+          <div className="text-xs text-slate-400">No published articles yet.</div>
+        )}
       </div>
     </div>
   );
@@ -212,14 +246,29 @@ export function BlogPostPage() {
   const [post, setPost] = useState<{ title: string; content: string; created_at: string } | null>(
     null
   );
+  const [error, setError] = useState('');
 
   useEffect(() => {
     if (!slug) return;
+    setPost(null);
+    setError('');
     void apiFetch<{ post: { title: string; content: string; created_at: string } }>(
-      `/api/public/blog/${slug}`
-    ).then((r) => setPost(r.post));
+      `/api/public/blog/${encodeURIComponent(slug)}`
+    )
+      .then((r) => setPost(r.post))
+      .catch((err) => setError(err instanceof Error ? err.message : 'Article not found.'));
   }, [slug]);
 
+  if (error) {
+    return (
+      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 space-y-3 text-sm text-rose-300">
+        <div>{error}</div>
+        <Link to="/blog" className="inline-block text-xs text-cyan-400 hover:underline">
+          &larr; Back to Blog
+        </Link>
+      </div>
+    );
+  }
   if (!post) return <div className="py-12 text-center text-slate-400">Loading...</div>;
 
   return (
@@ -231,7 +280,7 @@ export function BlogPostPage() {
       <div className="text-xs text-slate-500">{post.created_at.slice(0, 10)}</div>
       <div
         className="text-sm text-slate-300 space-y-3"
-        dangerouslySetInnerHTML={{ __html: post.content }}
+        dangerouslySetInnerHTML={{ __html: sanitizeHtml(post.content) }}
       />
     </div>
   );

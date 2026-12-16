@@ -163,12 +163,16 @@ export async function placeOrder(
   const profit = Number((charge - cost).toFixed(4));
 
   const orderId = await db.transaction(async (tx) => {
+    const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
     const userRow = await tx.queryOne<{
       id: number;
       balance: number;
+      spent: number;
       debit_limit: number;
       status: string;
-    }>('SELECT id, balance, debit_limit, status FROM users WHERE id = ?', [input.userId]);
+    }>(`SELECT id, balance, spent, debit_limit, status FROM users WHERE id = ?${lockSuffix}`, [
+      input.userId,
+    ]);
 
     if (!userRow || userRow.status !== 'active') {
       throw new OrderValidationError('User account is not active.', 403);
@@ -179,17 +183,15 @@ export async function placeOrder(
     }
 
     const nextBalance = Number((Number(userRow.balance) - charge).toFixed(4));
-    const currentUserSpent = await tx.queryOne<{ spent: number }>(
-      'SELECT spent FROM users WHERE id = ?',
-      [input.userId]
-    );
-    const nextSpent = Number((Number(currentUserSpent?.spent || 0) + charge).toFixed(4));
+    const nextSpent = Number((Number(userRow.spent || 0) + charge).toFixed(4));
 
-    await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-      nextBalance,
-      nextSpent,
-      input.userId,
-    ]);
+    const debitRes = await tx.execute(
+      "UPDATE users SET balance = ?, spent = ? WHERE id = ? AND status = 'active' AND (balance + debit_limit) >= ?",
+      [nextBalance, nextSpent, input.userId, charge]
+    );
+    if (debitRes.changes !== 1) {
+      throw new OrderValidationError('Insufficient balance for this order.', 402);
+    }
 
     const ins = await tx.execute(
       `INSERT INTO orders (
@@ -482,57 +484,59 @@ export async function syncProviderOrders(
         if (!changed) continue;
 
         await db.transaction(async (tx) => {
+          const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
           const fresh = await tx.queryOne<{
             status: string;
             charge: number;
             quantity: number;
+            refunded_amount: number;
             user_id: number;
-          }>('SELECT status, charge, quantity, user_id FROM orders WHERE id = ?', [o.id]);
+          }>(
+            `SELECT status, charge, quantity, refunded_amount, user_id FROM orders WHERE id = ?${lockSuffix}`,
+            [o.id]
+          );
           if (!fresh) return;
 
-          const wasRefunded = fresh.status === 'canceled' || fresh.status === 'refunded';
-          const willRefundFull = nextStatus === 'canceled' || nextStatus === 'refunded';
+          const chargeTotal = Number(fresh.charge);
+          const alreadyRefunded = Number(fresh.refunded_amount || 0);
+          const isTerminalRefund = nextStatus === 'canceled' || nextStatus === 'refunded';
+          let deltaRefund = 0;
+          let nextRefundedAmount = alreadyRefunded;
 
-          if (!wasRefunded && willRefundFull) {
+          if (isTerminalRefund) {
+            deltaRefund = Math.max(0, Number((chargeTotal - alreadyRefunded).toFixed(4)));
+            nextRefundedAmount = chargeTotal;
+          } else if (
+            nextStatus === 'partial' &&
+            nextRemains > 0 &&
+            nextRemains < fresh.quantity
+          ) {
+            const targetRefund = Math.min(
+              chargeTotal,
+              Number(((nextRemains / fresh.quantity) * chargeTotal).toFixed(4))
+            );
+            deltaRefund = Math.max(0, Number((targetRefund - alreadyRefunded).toFixed(4)));
+            nextRefundedAmount = Number((alreadyRefunded + deltaRefund).toFixed(4));
+          }
+
+          if (deltaRefund > 0) {
             const u = await tx.queryOne<{ balance: number; spent: number }>(
-              'SELECT balance, spent FROM users WHERE id = ?',
+              `SELECT balance, spent FROM users WHERE id = ?${lockSuffix}`,
               [fresh.user_id]
             );
             if (u) {
               await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-                Number((Number(u.balance) + Number(fresh.charge)).toFixed(4)),
-                Math.max(0, Number((Number(u.spent) - Number(fresh.charge)).toFixed(4))),
+                Number((Number(u.balance) + deltaRefund).toFixed(4)),
+                Math.max(0, Number((Number(u.spent) - deltaRefund).toFixed(4))),
                 fresh.user_id,
               ]);
               refunded++;
             }
-          } else if (
-            nextStatus === 'partial' &&
-            fresh.status !== 'partial' &&
-            !wasRefunded &&
-            nextRemains > 0 &&
-            nextRemains < fresh.quantity
-          ) {
-            const refundAmt = Number(((nextRemains / fresh.quantity) * Number(fresh.charge)).toFixed(4));
-            if (refundAmt > 0) {
-              const u = await tx.queryOne<{ balance: number; spent: number }>(
-                'SELECT balance, spent FROM users WHERE id = ?',
-                [fresh.user_id]
-              );
-              if (u) {
-                await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-                  Number((Number(u.balance) + refundAmt).toFixed(4)),
-                  Math.max(0, Number((Number(u.spent) - refundAmt).toFixed(4))),
-                  fresh.user_id,
-                ]);
-                refunded++;
-              }
-            }
           }
 
           await tx.execute(
-            "UPDATE orders SET status = ?, start_count = ?, remains = ?, error_message = '', updated_at = ? WHERE id = ?",
-            [nextStatus, nextStart, nextRemains, nowSqlStr(), o.id]
+            "UPDATE orders SET status = ?, start_count = ?, remains = ?, refunded_amount = ?, error_message = '', updated_at = ? WHERE id = ?",
+            [nextStatus, nextStart, nextRemains, nextRefundedAmount, nowSqlStr(), o.id]
           );
           updated++;
         });
