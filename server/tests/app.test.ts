@@ -142,20 +142,21 @@ describe('StarproSMM Full Integration Suite', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('bootstraps public config with StarproSMM branding without leaking admin setup state', async () => {
-    const res = await reqJson<{ site: Record<string, unknown>; currencies: unknown[] }>(
-      baseUrl,
-      null,
-      'GET',
-      '/api/public/bootstrap'
-    );
+  it('bootstraps public config with StarproSMM branding and single-slot admin status', async () => {
+    const res = await reqJson<{
+      site: Record<string, unknown>;
+      currencies: unknown[];
+      admin_install: { locked: boolean; single_slot_remaining: number; requires_token: boolean };
+    }>(baseUrl, null, 'GET', '/api/public/bootstrap');
     assert.equal(res.status, 200);
     assert.equal(res.data.site.site_name, 'StarproSMM');
     assert.equal('needs_admin_setup' in res.data.site, false);
+    assert.equal(res.data.admin_install.locked, false);
+    assert.equal(res.data.admin_install.single_slot_remaining, 1);
     assert.ok(res.data.currencies.length >= 4);
   });
 
-  it('enforces owner-only Super Admin install token, never promotes first registrant, and permanently locks after creation', async () => {
+  it('enforces single-slot Super Admin creation, never promotes first registrant, and permanently locks after creation', async () => {
     // 1. First user registering before any Super Admin exists must stay a regular user (even with role injection)
     const firstVisitorJar = new CookieJar();
     const firstSignup = await reqJson<{ user: { id: number; role: string } }>(
@@ -184,18 +185,29 @@ describe('StarproSMM Full Integration Suite', () => {
     });
     assert.equal(legacySetup.status, 404);
 
-    // 3. Owner install routes must reject when ADMIN_SETUP_TOKEN is not configured
-    const unconfigured = await reqJson<{ disabled?: boolean }>(
+    // 3. When ADMIN_SETUP_TOKEN is not configured, single open slot is available via /status and /verify
+    const statusBefore = await reqJson<{
+      locked: boolean;
+      single_slot_remaining: number;
+      requires_token: boolean;
+    }>(baseUrl, null, 'GET', '/api/admin-install/status');
+    assert.equal(statusBefore.status, 200);
+    assert.equal(statusBefore.data.locked, false);
+    assert.equal(statusBefore.data.single_slot_remaining, 1);
+    assert.equal(statusBefore.data.requires_token, false);
+
+    const openVerify = await reqJson<{ verified: boolean; requires_token: boolean }>(
       baseUrl,
       null,
       'POST',
       '/api/admin-install/verify',
-      { install_token: 'any-token-value-here-12345' }
+      {}
     );
-    assert.equal(unconfigured.status, 403);
-    assert.equal(unconfigured.data.disabled, true);
+    assert.equal(openVerify.status, 200);
+    assert.equal(openVerify.data.verified, true);
+    assert.equal(openVerify.data.requires_token, false);
 
-    // Configure owner-only installation token on server
+    // Configure owner-only installation token on server -> token becomes required
     const validInstallToken = 'owner-install-secret-token-9f8e7d6c5b4a';
     process.env.ADMIN_SETUP_TOKEN = validInstallToken;
 
@@ -370,6 +382,32 @@ describe('StarproSMM Full Integration Suite', () => {
       { role: 'staff' }
     );
     assert.equal(demoteLastSuperadmin.status, 400);
+
+    // Even existing Super Admin cannot create or promote a 2nd Super Admin (single-slot rule)
+    const secondSuperCreate = await reqJson<{ locked?: boolean }>(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/admin/users',
+      {
+        username: 'secondsuper',
+        email: 'secondsuper@starprosmm.test',
+        password: 'SecondPassword!123',
+        role: 'superadmin',
+      }
+    );
+    assert.equal(secondSuperCreate.status, 403);
+    assert.equal(secondSuperCreate.data.locked, true);
+
+    const promoteSecondSuper = await reqJson<{ locked?: boolean }>(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/users/${firstSignup.data.user.id}`,
+      { role: 'superadmin' }
+    );
+    assert.equal(promoteSecondSuper.status, 403);
+    assert.equal(promoteSecondSuper.data.locked, true);
   });
 
   it('registers users with referral tracking, enforces CSRF and RBAC', async () => {
@@ -2284,5 +2322,119 @@ describe('StarproSMM Full Integration Suite', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('supports single-slot open admin signup without token, returns customer details on bookings, and persists Light/Dark theme_mode', async () => {
+    // 1. Admin bookings endpoint includes customer email, phone, status, balance, service & category details
+    const ordersRes = await reqJson<{
+      orders: Array<{
+        id: number;
+        username: string;
+        user_email: string;
+        user_phone: string | null;
+        user_status: string;
+        service_name: string;
+        category_name: string;
+        link: string;
+      }>;
+    }>(baseUrl, adminJar, 'GET', '/api/admin/orders?q=creator2');
+    assert.equal(ordersRes.status, 200);
+    assert.ok(ordersRes.data.orders.length >= 1);
+    const sampleBooking = ordersRes.data.orders[0];
+    assert.equal(sampleBooking.username, 'creator2');
+    assert.equal(sampleBooking.user_email, 'creator2@example.com');
+    assert.ok(sampleBooking.service_name);
+    assert.ok(sampleBooking.link);
+
+    // 2. Theme mode persists via /api/admin/settings and surfaces in /api/public/bootstrap
+    const setLight = await reqJson(baseUrl, adminJar, 'PUT', '/api/admin/settings', {
+      theme_mode: 'light',
+    });
+    assert.equal(setLight.status, 200);
+
+    const bootLight = await reqJson<{ site: { theme_mode: string } }>(
+      baseUrl,
+      null,
+      'GET',
+      '/api/public/bootstrap'
+    );
+    assert.equal(bootLight.status, 200);
+    assert.equal(bootLight.data.site.theme_mode, 'light');
+
+    const setDark = await reqJson(baseUrl, adminJar, 'PUT', '/api/admin/settings', {
+      theme_mode: 'dark',
+    });
+    assert.equal(setDark.status, 200);
+
+    // 3. Fresh instance without ADMIN_SETUP_TOKEN allows 1 open admin slot then permanently locks
+    const prevTok = process.env.ADMIN_SETUP_TOKEN;
+    delete process.env.ADMIN_SETUP_TOKEN;
+    const rawFresh = new DatabaseSync(':memory:');
+    rawFresh.exec('PRAGMA foreign_keys = ON;');
+    const freshDb = createSqliteAdapter(rawFresh);
+    await runMigrations(freshDb);
+    await seedDatabase(freshDb);
+    const freshApp = createApp(freshDb);
+    const freshServer = http.createServer(freshApp);
+    await new Promise<void>((resolve) => freshServer.listen(0, '127.0.0.1', () => resolve()));
+    const freshUrl = `http://127.0.0.1:${(freshServer.address() as AddressInfo).port}`;
+
+    try {
+      const s1 = await reqJson<{ locked: boolean; single_slot_remaining: number; requires_token: boolean }>(
+        freshUrl,
+        null,
+        'GET',
+        '/api/admin-install/status'
+      );
+      assert.equal(s1.status, 200);
+      assert.equal(s1.data.locked, false);
+      assert.equal(s1.data.single_slot_remaining, 1);
+      assert.equal(s1.data.requires_token, false);
+
+      const firstSlot = await reqJson<{ user: { role: string; username: string } }>(
+        freshUrl,
+        new CookieJar(),
+        'POST',
+        '/api/admin-install/complete',
+        {
+          username: 'soleowner',
+          email: 'owner@starprosmm.test',
+          password: 'OwnerPassword!123',
+          first_name: 'Sole',
+          last_name: 'Owner',
+        }
+      );
+      assert.equal(firstSlot.status, 201);
+      assert.equal(firstSlot.data.user.role, 'superadmin');
+
+      const s2 = await reqJson<{ locked: boolean; single_slot_remaining: number }>(
+        freshUrl,
+        null,
+        'GET',
+        '/api/admin-install/status'
+      );
+      assert.equal(s2.status, 200);
+      assert.equal(s2.data.locked, true);
+      assert.equal(s2.data.single_slot_remaining, 0);
+
+      const secondSlot = await reqJson<{ locked?: boolean }>(
+        freshUrl,
+        new CookieJar(),
+        'POST',
+        '/api/admin-install/complete',
+        {
+          username: 'intruderadmin',
+          email: 'intruder@starprosmm.test',
+          password: 'OwnerPassword!123',
+        }
+      );
+      assert.equal(secondSlot.status, 403);
+      assert.equal(secondSlot.data.locked, true);
+    } finally {
+      if (prevTok !== undefined) process.env.ADMIN_SETUP_TOKEN = prevTok;
+      await new Promise<void>((resolve) => freshServer.close(() => resolve()));
+      await freshDb.close();
+    }
+  });
 });
+
 

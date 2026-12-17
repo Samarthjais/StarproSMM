@@ -521,6 +521,43 @@ BEGIN
     CREATE TRIGGER on_auth_user_created
       AFTER INSERT ON auth.users
       FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+    -- Lock down backend tables from direct PostgREST Data API access via publishable keys;
+    -- Express server connections (postgres.* / service_role) bypass RLS safely.
+    ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.settings ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.currencies ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.sessions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.password_resets ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.providers ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.services ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.user_custom_rates ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.order_tasks ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.payment_methods ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.bank_accounts ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.fund_transfers ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.referral_clicks ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.referral_commissions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.ticket_subjects ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.tickets ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.ticket_messages ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.child_panels ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.cms_pages ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.blog_posts ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.news_updates ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.modules ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.guard_logs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.api_keys ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.api_request_logs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.api_rate_limits ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.api_idempotency_keys ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.provider_service_mappings ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.wallet_transactions ENABLE ROW LEVEL SECURITY;
   END IF;
 END
 $supabase$;

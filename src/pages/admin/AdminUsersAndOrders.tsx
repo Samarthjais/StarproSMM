@@ -11,10 +11,14 @@ import {
   X,
   Lock,
   Unlock,
+  Eye,
+  ExternalLink,
+  Search,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
 import { useApp } from '@/context/AppContext';
+import { toSafeExternalUrl } from '@/utils/safeUrl';
 import { ADMIN_PERMISSIONS, type SafeUser } from '@shared/types';
 
 export function AdminUsersTab() {
@@ -118,14 +122,16 @@ export function AdminUsersTab() {
     }
   }
 
+  const hasSuperAdmin = users.some((u) => u.role === 'superadmin');
+
   return (
     <div className="space-y-6">
       {msg && (
         <div
           className={`rounded-xl border p-3 text-xs ${
             msg.ok
-              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
           }`}
         >
           {msg.text}
@@ -133,83 +139,92 @@ export function AdminUsersTab() {
       )}
 
       <div className="grid lg:grid-cols-2 gap-4">
-        <form onSubmit={createUser} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm flex items-center gap-1.5">
-            <Plus className="h-4 w-4" /> {isSuperAdmin ? 'Create User / Staff' : 'Create User'}
+        <form onSubmit={createUser} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-sm flex items-center gap-1.5 text-slate-900 dark:text-white">
+              <Plus className="h-4 w-4" /> {isSuperAdmin ? 'Create Customer / Staff' : 'Create Customer'}
+            </div>
+            {hasSuperAdmin && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                <Lock className="h-3 w-3" /> 1/1 Admin Slot Locked
+              </span>
+            )}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <input required placeholder="Username" value={newForm.username} onChange={(e) => setNewForm({ ...newForm, username: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input required type="email" placeholder="Email" value={newForm.email} onChange={(e) => setNewForm({ ...newForm, email: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input placeholder="Phone / WhatsApp (optional)" value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input required type="password" minLength={8} placeholder="Password (8+ chars)" value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <select value={isSuperAdmin ? newForm.role : 'user'} onChange={(e) => setNewForm({ ...newForm, role: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
-              <option value="user">User</option>
+            <input required placeholder="Username" value={newForm.username} onChange={(e) => setNewForm({ ...newForm, username: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <input required type="email" placeholder="Email" value={newForm.email} onChange={(e) => setNewForm({ ...newForm, email: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <input placeholder="Phone / WhatsApp (optional)" value={newForm.phone} onChange={(e) => setNewForm({ ...newForm, phone: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <input required type="password" minLength={8} placeholder="Password (8+ chars)" value={newForm.password} onChange={(e) => setNewForm({ ...newForm, password: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <select value={isSuperAdmin ? newForm.role : 'user'} onChange={(e) => setNewForm({ ...newForm, role: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
+              <option value="user">Customer (User)</option>
               {isSuperAdmin && <option value="staff">Staff</option>}
-              {isSuperAdmin && <option value="superadmin">Superadmin</option>}
+              {isSuperAdmin && !hasSuperAdmin && <option value="superadmin">Superadmin</option>}
             </select>
-            <input type="number" step="0.01" min="0" placeholder="Initial Balance ($)" value={newForm.balance} onChange={(e) => setNewForm({ ...newForm, balance: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+            <input type="number" step="0.01" min="0" placeholder="Initial Balance ($)" value={newForm.balance} onChange={(e) => setNewForm({ ...newForm, balance: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
           </div>
           <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">Add Account</button>
         </form>
 
-        <form onSubmit={adjustBalance} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm">Adjust User Balance</div>
+        <form onSubmit={adjustBalance} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="font-semibold text-sm text-slate-900 dark:text-white">Adjust User Balance</div>
           <div className="grid grid-cols-2 gap-2">
-            <select required value={balDelta.userId} onChange={(e) => setBalDelta({ ...balDelta, userId: Number(e.target.value) })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+            <select required value={balDelta.userId} onChange={(e) => setBalDelta({ ...balDelta, userId: Number(e.target.value) })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               <option value={0}>Select user...</option>
               {users.map((u) => <option key={u.id} value={u.id}>{u.username} (${u.balance.toFixed(2)})</option>)}
             </select>
-            <select value={balDelta.type} onChange={(e) => setBalDelta({ ...balDelta, type: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+            <select value={balDelta.type} onChange={(e) => setBalDelta({ ...balDelta, type: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               <option value="credit">Credit (+)</option>
               <option value="debit">Debit (-)</option>
             </select>
-            <input required type="number" step="0.01" min="0.01" placeholder="Amount USD" value={balDelta.amount} onChange={(e) => setBalDelta({ ...balDelta, amount: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input placeholder="Note" value={balDelta.note} onChange={(e) => setBalDelta({ ...balDelta, note: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+            <input required type="number" step="0.01" min="0.01" placeholder="Amount USD" value={balDelta.amount} onChange={(e) => setBalDelta({ ...balDelta, amount: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <input placeholder="Note" value={balDelta.note} onChange={(e) => setBalDelta({ ...balDelta, note: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
           </div>
-          <button type="submit" className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 font-semibold text-emerald-300">Apply Adjustment</button>
+          <button type="submit" className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 font-semibold text-emerald-700 dark:text-emerald-300">Apply Adjustment</button>
         </form>
       </div>
 
       {editing && (
-        <form onSubmit={saveRoleEdit} className="rounded-2xl border border-indigo-500/40 bg-slate-900 p-4 space-y-3 text-xs">
-          <div className="font-bold text-sm">Edit Account: {editing.username}</div>
+        <form onSubmit={saveRoleEdit} className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="font-bold text-sm text-slate-900 dark:text-white">Edit Account: {editing.username}</div>
           <div className="grid sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-slate-400 mb-1">Role</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Role</label>
               <select
                 value={editing.role}
                 disabled={!isSuperAdmin}
                 onChange={(e) => setEditing({ ...editing, role: e.target.value as SafeUser['role'] })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 disabled:opacity-60"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white disabled:opacity-60"
               >
                 <option value="user">user</option>
                 {isSuperAdmin && <option value="staff">staff</option>}
-                {isSuperAdmin && <option value="superadmin">superadmin</option>}
+                {isSuperAdmin && (editing.role === 'superadmin' || !hasSuperAdmin) && (
+                  <option value="superadmin">superadmin</option>
+                )}
               </select>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Status</label>
-              <select value={editing.status} onChange={(e) => setEditing({ ...editing, status: e.target.value as SafeUser['status'] })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Status</label>
+              <select value={editing.status} onChange={(e) => setEditing({ ...editing, status: e.target.value as SafeUser['status'] })} className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white">
                 <option value="active">active</option>
                 <option value="suspended">suspended</option>
               </select>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Reset Password (optional)</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Reset Password (optional)</label>
               <input
                 type="password"
                 minLength={8}
                 placeholder="New password (8+ chars)"
                 value={editPassword}
                 onChange={(e) => setEditPassword(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               />
             </div>
           </div>
           {isSuperAdmin && editing.role === 'staff' && (
             <div className="flex flex-wrap gap-3 pt-1">
               {ADMIN_PERMISSIONS.map((perm) => (
-                <label key={perm} className="flex items-center gap-1.5">
+                <label key={perm} className="flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
                   <input
                     type="checkbox"
                     checked={Boolean(editing.permissions[perm])}
@@ -233,7 +248,7 @@ export function AdminUsersTab() {
                 setEditing(null);
                 setEditPassword('');
               }}
-              className="rounded-xl border border-slate-700 px-4 py-1.5"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-1.5 text-slate-700 dark:text-slate-200"
             >
               Cancel
             </button>
@@ -242,16 +257,16 @@ export function AdminUsersTab() {
       )}
 
       <div className="flex gap-2">
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search username/email..." className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs" />
-        <button type="button" onClick={() => void load()} className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs">Filter</button>
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search username/email..." className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-white" />
+        <button type="button" onClick={() => void load()} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">Filter</button>
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 text-slate-400">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
             <tr>
               <th className="p-3">ID</th>
-              <th className="p-3">User</th>
+              <th className="p-3">User Details</th>
               <th className="p-3">Role</th>
               <th className="p-3">Balance</th>
               <th className="p-3">Spent</th>
@@ -259,29 +274,29 @@ export function AdminUsersTab() {
               <th className="p-3">Actions</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {users.map((u) => (
-              <tr key={u.id}>
-                <td className="p-3 font-mono">#{u.id}</td>
+              <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                <td className="p-3 font-mono text-slate-600 dark:text-slate-300">#{u.id}</td>
                 <td className="p-3">
                   <div className="flex items-center gap-2">
-                    <span className="font-semibold">{u.username}</span>
+                    <span className="font-semibold text-slate-900 dark:text-white">{u.username}</span>
                     {u.supabase_uid && (
-                      <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                         Supabase
                       </span>
                     )}
                   </div>
-                  <div className="text-slate-400">{u.email}</div>
+                  <div className="text-slate-600 dark:text-slate-400">{u.email}</div>
                   {(u.first_name || u.last_name || u.phone) && (
                     <div className="text-[11px] text-slate-500">
                       {[ `${u.first_name || ''} ${u.last_name || ''}`.trim(), u.phone ].filter(Boolean).join(' • ')}
                     </div>
                   )}
                 </td>
-                <td className="p-3 uppercase font-mono">{u.role}</td>
-                <td className="p-3 text-emerald-300 font-semibold">${u.balance.toFixed(2)}</td>
-                <td className="p-3">${u.spent.toFixed(2)}</td>
+                <td className="p-3 uppercase font-mono text-slate-700 dark:text-slate-300">{u.role}</td>
+                <td className="p-3 text-emerald-600 dark:text-emerald-300 font-semibold tabular-nums">${u.balance.toFixed(2)}</td>
+                <td className="p-3 text-slate-700 dark:text-slate-300 tabular-nums">${u.spent.toFixed(2)}</td>
                 <td className="p-3"><StatusBadge status={u.status} /></td>
                 <td className="p-3">
                   {isSuperAdmin || u.role === 'user' ? (
@@ -291,7 +306,7 @@ export function AdminUsersTab() {
                         setEditing(u);
                         setEditPassword('');
                       }}
-                      className="rounded-lg border border-slate-700 px-2.5 py-1 hover:bg-slate-800"
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                     >
                       Manage
                     </button>
@@ -514,49 +529,49 @@ export function AdminServicesTab() {
         <div
           className={`rounded-xl border p-3 text-xs ${
             feedback.ok
-              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
           }`}
         >
           {feedback.text}
         </div>
       )}
       <div className="grid lg:grid-cols-12 gap-4">
-        <form onSubmit={addCategory} className="lg:col-span-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm">Add Category</div>
-          <input required placeholder="Category name" value={catName} onChange={(e) => setCatName(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+        <form onSubmit={addCategory} className="lg:col-span-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="font-semibold text-sm text-slate-900 dark:text-white">Add Category</div>
+          <input required placeholder="Category name" value={catName} onChange={(e) => setCatName(e.target.value)} className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
           <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">Create Category</button>
-          <div className="pt-2 space-y-1 max-h-44 overflow-y-auto">
+          <div className="pt-2 space-y-1 max-h-44 overflow-y-auto text-slate-700 dark:text-slate-300">
             {categories.map((c) => (
-              <div key={String(c.id)} className="flex justify-between items-center border-t border-slate-800 pt-1.5">
+              <div key={String(c.id)} className="flex justify-between items-center border-t border-slate-200 dark:border-slate-800 pt-1.5">
                 <span>#{String(c.id)} {String(c.name)}</span>
               </div>
             ))}
           </div>
         </form>
 
-        <form onSubmit={addService} className="lg:col-span-8 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm">Add Service</div>
+        <form onSubmit={addService} className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="font-semibold text-sm text-slate-900 dark:text-white">Add Service</div>
           <div className="grid sm:grid-cols-3 gap-2">
-            <select value={svcForm.category_id} onChange={(e) => setSvcForm({ ...svcForm, category_id: Number(e.target.value) })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+            <select value={svcForm.category_id} onChange={(e) => setSvcForm({ ...svcForm, category_id: Number(e.target.value) })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               {categories.map((c) => <option key={String(c.id)} value={Number(c.id)}>{String(c.name)}</option>)}
             </select>
-            <input required placeholder="Service name" value={svcForm.name} onChange={(e) => setSvcForm({ ...svcForm, name: e.target.value })} className="sm:col-span-2 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <select value={svcForm.package_type} onChange={(e) => setSvcForm({ ...svcForm, package_type: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2">
+            <input required placeholder="Service name" value={svcForm.name} onChange={(e) => setSvcForm({ ...svcForm, name: e.target.value })} className="sm:col-span-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+            <select value={svcForm.package_type} onChange={(e) => setSvcForm({ ...svcForm, package_type: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               <option value="default">Default</option>
               <option value="package">Package</option>
               <option value="custom_comments">Custom Comments</option>
               <option value="subscriptions">Subscriptions</option>
             </select>
-            <input required type="number" step="0.01" placeholder="Rate / 1k" value={svcForm.rate_per_1000} onChange={(e) => setSvcForm({ ...svcForm, rate_per_1000: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+            <input required type="number" step="0.01" placeholder="Rate / 1k" value={svcForm.rate_per_1000} onChange={(e) => setSvcForm({ ...svcForm, rate_per_1000: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
             <div className="grid grid-cols-2 gap-1.5">
-              <input required type="number" placeholder="Min" value={svcForm.min_qty} onChange={(e) => setSvcForm({ ...svcForm, min_qty: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-2 py-2" />
-              <input required type="number" placeholder="Max" value={svcForm.max_qty} onChange={(e) => setSvcForm({ ...svcForm, max_qty: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-2 py-2" />
+              <input required type="number" placeholder="Min" value={svcForm.min_qty} onChange={(e) => setSvcForm({ ...svcForm, min_qty: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-2 text-slate-900 dark:text-white" />
+              <input required type="number" placeholder="Max" value={svcForm.max_qty} onChange={(e) => setSvcForm({ ...svcForm, max_qty: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-2 text-slate-900 dark:text-white" />
             </div>
             <select
               value={svcForm.provider_id}
               onChange={(e) => setSvcForm({ ...svcForm, provider_id: e.target.value })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="">Manual (No Provider)</option>
               {providers.map((p) => (
@@ -569,7 +584,7 @@ export function AdminServicesTab() {
               placeholder="Provider Service ID (optional)"
               value={svcForm.provider_service_id}
               onChange={(e) => setSvcForm({ ...svcForm, provider_service_id: e.target.value })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
             <input
               type="number"
@@ -577,15 +592,15 @@ export function AdminServicesTab() {
               placeholder="Provider Cost / 1k"
               value={svcForm.provider_rate}
               onChange={(e) => setSvcForm({ ...svcForm, provider_rate: e.target.value })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
           </div>
-          <input placeholder="Description" value={svcForm.description} onChange={(e) => setSvcForm({ ...svcForm, description: e.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-          <div className="flex flex-wrap items-center gap-3">
+          <input placeholder="Description" value={svcForm.description} onChange={(e) => setSvcForm({ ...svcForm, description: e.target.value })} className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white" />
+          <div className="flex flex-wrap items-center gap-3 text-slate-700 dark:text-slate-300">
             <select
               value={svcForm.margin_type}
               onChange={(e) => setSvcForm({ ...svcForm, margin_type: e.target.value as 'percentage' | 'fixed' })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
             >
               <option value="percentage">Markup %</option>
               <option value="fixed">Fixed Margin ($)</option>
@@ -598,7 +613,7 @@ export function AdminServicesTab() {
                 placeholder="Fixed +$"
                 value={svcForm.fixed_margin}
                 onChange={(e) => setSvcForm({ ...svcForm, fixed_margin: e.target.value })}
-                className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-28 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               />
             ) : (
               <input
@@ -608,7 +623,7 @@ export function AdminServicesTab() {
                 placeholder="Markup %"
                 value={svcForm.markup_pct}
                 onChange={(e) => setSvcForm({ ...svcForm, markup_pct: e.target.value })}
-                className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-28 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               />
             )}
             <label className="flex items-center gap-1.5">
@@ -620,7 +635,7 @@ export function AdminServicesTab() {
               Lock Custom Price
             </label>
           </div>
-          <div className="flex flex-wrap gap-4">
+          <div className="flex flex-wrap gap-4 text-slate-700 dark:text-slate-300">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.dripfeed_enabled} onChange={(e) => setSvcForm({ ...svcForm, dripfeed_enabled: e.target.checked })} /> Drip-feed</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.refill_enabled} onChange={(e) => setSvcForm({ ...svcForm, refill_enabled: e.target.checked })} /> Refill</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.cancel_enabled} onChange={(e) => setSvcForm({ ...svcForm, cancel_enabled: e.target.checked })} /> Cancel</label>
@@ -630,16 +645,16 @@ export function AdminServicesTab() {
       </div>
 
       {editSvc && (
-        <form onSubmit={saveServicePricing} className="rounded-2xl border border-indigo-500/40 bg-slate-900/90 p-4 space-y-3 text-xs">
+        <form onSubmit={saveServicePricing} className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900/90 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-sm">Edit Pricing — #{editSvc.id} {editSvc.name}</span>
-            <button type="button" onClick={() => setEditSvc(null)} className="text-slate-400 hover:text-white">
+            <span className="font-semibold text-sm text-slate-900 dark:text-white">Edit Pricing — #{editSvc.id} {editSvc.name}</span>
+            <button type="button" onClick={() => setEditSvc(null)} className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">
               <X className="h-4 w-4" />
             </button>
           </div>
           <div className="grid sm:grid-cols-4 gap-2">
             <div>
-              <label className="block text-slate-400 mb-1">Selling Rate / 1K ($)</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Selling Rate / 1K ($)</label>
               <input
                 type="number"
                 step="0.0001"
@@ -647,15 +662,15 @@ export function AdminServicesTab() {
                 required
                 value={editSvc.rate_per_1000}
                 onChange={(e) => setEditSvc({ ...editSvc, rate_per_1000: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-slate-900 dark:text-white"
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Margin Mode</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Margin Mode</label>
               <select
                 value={editSvc.margin_type}
                 onChange={(e) => setEditSvc({ ...editSvc, margin_type: e.target.value as 'percentage' | 'fixed' })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
               >
                 <option value="percentage">Percentage (%)</option>
                 <option value="fixed">Fixed (+$)</option>
@@ -663,31 +678,31 @@ export function AdminServicesTab() {
             </div>
             {editSvc.margin_type === 'fixed' ? (
               <div>
-                <label className="block text-slate-400 mb-1">Fixed Margin ($)</label>
+                <label className="block text-slate-600 dark:text-slate-400 mb-1">Fixed Margin ($)</label>
                 <input
                   type="number"
                   step="0.01"
                   min="0"
                   value={editSvc.fixed_margin}
                   onChange={(e) => setEditSvc({ ...editSvc, fixed_margin: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-slate-900 dark:text-white"
                 />
               </div>
             ) : (
               <div>
-                <label className="block text-slate-400 mb-1">Markup %</label>
+                <label className="block text-slate-600 dark:text-slate-400 mb-1">Markup %</label>
                 <input
                   type="number"
                   step="1"
                   min="0"
                   value={editSvc.markup_pct}
                   onChange={(e) => setEditSvc({ ...editSvc, markup_pct: e.target.value })}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-slate-900 dark:text-white"
                 />
               </div>
             )}
             <div className="flex flex-col justify-end gap-1.5">
-              <label className="inline-flex items-center gap-1.5 text-slate-200">
+              <label className="inline-flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
                 <input
                   type="checkbox"
                   checked={editSvc.custom_price_locked}
@@ -695,7 +710,7 @@ export function AdminServicesTab() {
                 />
                 Lock Custom Selling Price
               </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-400">
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
                 <input
                   type="checkbox"
                   checked={editSvc.sync_price}
@@ -717,12 +732,12 @@ export function AdminServicesTab() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search ID, service, provider..."
-            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 w-60"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 w-60 text-slate-900 dark:text-white"
           />
           <select
             value={filterCat}
             onChange={(e) => setFilterCat(e.target.value)}
-            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
           >
             <option value="all">All Categories ({categories.length})</option>
             {categories.map((c) => (
@@ -736,16 +751,16 @@ export function AdminServicesTab() {
           type="button"
           disabled={syncingAll}
           onClick={() => void refreshFromPermittedProviders()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
           {syncingAll ? 'Syncing Providers...' : 'Refresh Synced Services'}
         </button>
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 text-slate-400">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
             <tr>
               <th className="p-3">ID</th>
               <th className="p-3">Service</th>
@@ -756,13 +771,13 @@ export function AdminServicesTab() {
               <th className="p-3 text-right">Actions</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {filteredServices.map((s) => (
-              <tr key={String(s.id)} className="hover:bg-slate-800/30">
-                <td className="p-3 font-mono tabular-nums text-slate-400">#{String(s.id)}</td>
+              <tr key={String(s.id)} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                <td className="p-3 font-mono tabular-nums text-slate-500 dark:text-slate-400">#{String(s.id)}</td>
                 <td className="p-3">
-                  <div className="font-semibold text-slate-100">{String(s.name)}</div>
-                  <div className="text-slate-400">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">{String(s.name)}</div>
+                  <div className="text-slate-600 dark:text-slate-400">
                     {String(s.category_name)} • {String(s.package_type)} • Min/Max:{' '}
                     <span className="tabular-nums">{Number(s.min_qty).toLocaleString()}–{Number(s.max_qty).toLocaleString()}</span>
                   </div>
@@ -770,8 +785,8 @@ export function AdminServicesTab() {
                 <td className="p-3">
                   {s.provider_name ? (
                     <div>
-                      <span className="text-cyan-300 font-medium">{String(s.provider_name)}</span>
-                      <div className="text-[11px] font-mono text-slate-400">
+                      <span className="text-cyan-700 dark:text-cyan-300 font-medium">{String(s.provider_name)}</span>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                         Remote #{String(s.provider_service_id || '-')} •{' '}
                         {Number(s.custom_price_locked) === 1
                           ? 'Price Locked'
@@ -786,10 +801,10 @@ export function AdminServicesTab() {
                     <span className="text-slate-500">Manual</span>
                   )}
                 </td>
-                <td className="p-3 text-right font-mono tabular-nums text-slate-400">
+                <td className="p-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
                   ${Number(s.provider_rate || 0).toFixed(4)}
                 </td>
-                <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-300">
+                <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
                   ${Number(s.rate_per_1000).toFixed(4)}
                 </td>
                 <td className="p-3">
@@ -797,7 +812,7 @@ export function AdminServicesTab() {
                     type="button"
                     onClick={() => void toggleService(Number(s.id), Boolean(s.is_active))}
                     className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                      s.is_active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                      s.is_active ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     {s.is_active ? 'Active' : 'Disabled'}
@@ -810,7 +825,7 @@ export function AdminServicesTab() {
                       onClick={() => void togglePriceLock(Number(s.id), Number(s.custom_price_locked) === 1)}
                       title={Number(s.custom_price_locked) === 1 ? 'Unlock Selling Price' : 'Lock Selling Price'}
                       className={`${
-                        Number(s.custom_price_locked) === 1 ? 'text-amber-300' : 'text-slate-500 hover:text-slate-300'
+                        Number(s.custom_price_locked) === 1 ? 'text-amber-600 dark:text-amber-300' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
                       }`}
                     >
                       {Number(s.custom_price_locked) === 1 ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
@@ -830,11 +845,11 @@ export function AdminServicesTab() {
                         })
                       }
                       title="Edit Service Pricing"
-                      className="text-slate-400 hover:text-cyan-300"
+                      className="text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-400 hover:text-rose-300">
+                    <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-600 dark:text-rose-400 hover:text-rose-500 dark:hover:text-rose-300">
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
@@ -843,7 +858,7 @@ export function AdminServicesTab() {
             ))}
             {filteredServices.length === 0 && (
               <tr>
-                <td colSpan={7} className="p-6 text-center text-slate-400">
+                <td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-400">
                   No services match the current filter. Connect a provider or create a service above.
                 </td>
               </tr>
@@ -1219,25 +1234,25 @@ export function AdminProvidersTab() {
   return (
     <div className="space-y-4">
       {msg && (
-        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-300">
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-700 dark:text-cyan-300">
           {msg}
         </div>
       )}
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="text-slate-400">
+        <div className="text-slate-600 dark:text-slate-400">
           Connect external SMM API v2 providers, allow automatic refreshes, and keep catalog rates synced.
         </div>
         <button
           type="button"
           disabled={syncingAll}
           onClick={() => void syncAllPermitted()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
           {syncingAll ? 'Refreshing Providers...' : 'Sync All Permitted Providers'}
@@ -1246,7 +1261,7 @@ export function AdminProvidersTab() {
 
       <form
         onSubmit={addProvider}
-        className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs"
+        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none"
       >
         <div className="grid sm:grid-cols-5 gap-2">
           <input
@@ -1254,7 +1269,7 @@ export function AdminProvidersTab() {
             placeholder="Provider Name (e.g. JustAnotherPanel)"
             value={form.name}
             onChange={(e) => setForm({ ...form, name: e.target.value })}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
           />
           <input
             required
@@ -1262,7 +1277,7 @@ export function AdminProvidersTab() {
             placeholder="API v2 URL (https://provider.com/api/v2)"
             value={form.api_url}
             onChange={(e) => setForm({ ...form, api_url: e.target.value })}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
           />
           <input
             required
@@ -1270,12 +1285,12 @@ export function AdminProvidersTab() {
             placeholder="Provider API Key"
             value={form.api_key}
             onChange={(e) => setForm({ ...form, api_key: e.target.value })}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
           />
           <select
             value={form.api_version}
             onChange={(e) => setForm({ ...form, api_version: e.target.value })}
-            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
           >
             <option value="auto">Auto-Detect API</option>
             <option value="v2_form">API v2 (Form)</option>
@@ -1286,7 +1301,7 @@ export function AdminProvidersTab() {
             Connect Provider
           </button>
         </div>
-        <div className="flex flex-wrap items-center gap-4 border-t border-slate-800/80 pt-2.5 text-slate-300">
+        <div className="flex flex-wrap items-center gap-4 border-t border-slate-200 dark:border-slate-800/80 pt-2.5 text-slate-700 dark:text-slate-300">
           <label className="inline-flex items-center gap-1.5">
             <input
               type="checkbox"
@@ -1296,26 +1311,26 @@ export function AdminProvidersTab() {
             Permit Auto-Refresh
           </label>
           <label className="inline-flex items-center gap-1.5">
-            <span className="text-slate-400">Every</span>
+            <span className="text-slate-600 dark:text-slate-400">Every</span>
             <input
               type="number"
               min="1"
               max="1440"
               value={form.sync_interval_minutes}
               onChange={(e) => setForm({ ...form, sync_interval_minutes: e.target.value })}
-              className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+              className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-center tabular-nums text-slate-900 dark:text-white"
             />
-            <span className="text-slate-400">min</span>
+            <span className="text-slate-600 dark:text-slate-400">min</span>
           </label>
           <label className="inline-flex items-center gap-1.5">
-            <span className="text-slate-400">Default Markup %</span>
+            <span className="text-slate-600 dark:text-slate-400">Default Markup %</span>
             <input
               type="number"
               min="0"
               max="5000"
               value={form.default_markup_pct}
               onChange={(e) => setForm({ ...form, default_markup_pct: e.target.value })}
-              className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+              className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-center tabular-nums text-slate-900 dark:text-white"
             />
           </label>
           <label className="inline-flex items-center gap-1.5">
@@ -1340,11 +1355,11 @@ export function AdminProvidersTab() {
       {editing && (
         <form
           onSubmit={saveEdit}
-          className="rounded-2xl border border-indigo-500/40 bg-slate-900/90 p-4 space-y-3 text-xs"
+          className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900/90 p-4 space-y-3 text-xs shadow-sm dark:shadow-none"
         >
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-sm">Edit Provider #{editing.id}</span>
-            <button type="button" onClick={() => setEditing(null)} className="text-slate-400 hover:text-white">
+            <span className="font-semibold text-sm text-slate-900 dark:text-white">Edit Provider #{editing.id}</span>
+            <button type="button" onClick={() => setEditing(null)} className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -1354,7 +1369,7 @@ export function AdminProvidersTab() {
               value={editing.name}
               onChange={(e) => setEditing({ ...editing, name: e.target.value })}
               placeholder="Provider Name"
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
             <input
               required
@@ -1362,19 +1377,19 @@ export function AdminProvidersTab() {
               value={editing.api_url}
               onChange={(e) => setEditing({ ...editing, api_url: e.target.value })}
               placeholder="API v2 URL"
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
             <input
               type="password"
               value={editing.api_key}
               onChange={(e) => setEditing({ ...editing, api_key: e.target.value })}
               placeholder="New API Key (leave blank to keep)"
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
             <select
               value={editing.api_version}
               onChange={(e) => setEditing({ ...editing, api_version: e.target.value })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="auto">Auto-Detect API</option>
               <option value="v2_form">API v2 (Form)</option>
@@ -1384,13 +1399,13 @@ export function AdminProvidersTab() {
             <select
               value={editing.status}
               onChange={(e) => setEditing({ ...editing, status: e.target.value })}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="active">Active</option>
               <option value="inactive">Inactive</option>
             </select>
           </div>
-          <div className="flex flex-wrap items-center gap-4 border-t border-slate-800 pt-2.5 text-slate-300">
+          <div className="flex flex-wrap items-center gap-4 border-t border-slate-200 dark:border-slate-800 pt-2.5 text-slate-700 dark:text-slate-300">
             <label className="inline-flex items-center gap-1.5">
               <input
                 type="checkbox"
@@ -1400,26 +1415,26 @@ export function AdminProvidersTab() {
               Permit Auto-Refresh
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <span className="text-slate-400">Every</span>
+              <span className="text-slate-600 dark:text-slate-400">Every</span>
               <input
                 type="number"
                 min="1"
                 max="1440"
                 value={editing.sync_interval_minutes}
                 onChange={(e) => setEditing({ ...editing, sync_interval_minutes: e.target.value })}
-                className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+                className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-center tabular-nums text-slate-900 dark:text-white"
               />
-              <span className="text-slate-400">min</span>
+              <span className="text-slate-600 dark:text-slate-400">min</span>
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <span className="text-slate-400">Default Markup %</span>
+              <span className="text-slate-600 dark:text-slate-400">Default Markup %</span>
               <input
                 type="number"
                 min="0"
                 max="5000"
                 value={editing.default_markup_pct}
                 onChange={(e) => setEditing({ ...editing, default_markup_pct: e.target.value })}
-                className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+                className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-center tabular-nums text-slate-900 dark:text-white"
               />
             </label>
             <label className="inline-flex items-center gap-1.5">
@@ -1445,9 +1460,9 @@ export function AdminProvidersTab() {
         </form>
       )}
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 text-slate-400">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
             <tr>
               <th className="p-3">Provider</th>
               <th className="p-3">API Endpoint</th>
@@ -1458,38 +1473,38 @@ export function AdminProvidersTab() {
               <th className="p-3">Actions</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {providers.map((p) => {
               const id = Number(p.id);
               const name = String(p.name);
               const busy = busyId === id;
               const autoSync = Boolean(p.auto_sync_enabled) && String(p.status) === 'active';
               return (
-                <tr key={id} className="hover:bg-slate-800/30">
+                <tr key={id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                   <td className="p-3">
-                    <div className="font-semibold text-slate-100">{name}</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">{name}</div>
                     {Boolean(p.last_service_sync_at || p.last_sync_at) && (
                       <div className="text-[11px] font-mono tabular-nums text-slate-500">
                         Last sync: {String(p.last_service_sync_at || p.last_sync_at)}
                       </div>
                     )}
                     {Boolean(p.last_sync_error) && (
-                      <div className="text-[11px] text-rose-400 mt-0.5 max-w-[220px] truncate" title={String(p.last_sync_error)}>
+                      <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5 max-w-[220px] truncate" title={String(p.last_sync_error)}>
                         Error: {String(p.last_sync_error)}
                       </div>
                     )}
                   </td>
                   <td className="p-3 max-w-[220px]">
-                    <div className="font-mono text-cyan-300 truncate">{String(p.api_url)}</div>
-                    <div className="text-[11px] font-mono text-slate-400">
+                    <div className="font-mono text-cyan-700 dark:text-cyan-300 truncate">{String(p.api_url)}</div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                       Adapter: {String(p.detected_format || p.api_version || 'auto')}
                     </div>
                   </td>
-                  <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-300">
+                  <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
                     {Number(p.balance || 0).toFixed(2)} {String(p.currency || 'USD')}
                   </td>
                   <td className="p-3">
-                    <div className={`font-medium tabular-nums ${autoSync ? 'text-emerald-300' : 'text-slate-400'}`}>
+                    <div className={`font-medium tabular-nums ${autoSync ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}`}>
                       {autoSync ? `Every ${Number(p.sync_interval_minutes || 15)}m` : 'Paused'}
                     </div>
                     <div className="text-[11px] text-slate-500 tabular-nums">
@@ -1497,7 +1512,7 @@ export function AdminProvidersTab() {
                       {Boolean(p.auto_import_new) ? 'Auto-import ON' : 'Manual import'}
                     </div>
                   </td>
-                  <td className="p-3 text-right font-mono tabular-nums">
+                  <td className="p-3 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                     {Number(p.active_service_count ?? p.service_count ?? 0)} / {Number(p.service_count || 0)}
                   </td>
                   <td className="p-3">
@@ -1509,7 +1524,7 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void testProvider(id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} /> Balance
                       </button>
@@ -1517,7 +1532,7 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void openServiceBrowser(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-500/30 px-2 py-1 hover:bg-indigo-500/30 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/15 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 border border-indigo-500/30 px-2 py-1 hover:bg-indigo-500/25 dark:hover:bg-indigo-500/30 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <Download className="h-3 w-3" /> Browse & Import
                       </button>
@@ -1525,7 +1540,7 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void syncProviderServices(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 text-cyan-300 px-2 py-1 hover:bg-cyan-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 px-2 py-1 hover:bg-cyan-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         Sync Now
                       </button>
@@ -1533,7 +1548,7 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void syncProviderOrdersNow(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 text-emerald-300 px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         Sync Orders
                       </button>
@@ -1555,7 +1570,7 @@ export function AdminProvidersTab() {
                             auto_import_new: Boolean(p.auto_import_new),
                           })
                         }
-                        className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                         title="Edit Provider & Auto-Sync Settings"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
@@ -1574,7 +1589,7 @@ export function AdminProvidersTab() {
                             setError(err instanceof Error ? err.message : 'Unable to delete provider.');
                           }
                         }}
-                        className="rounded-lg border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
+                        className="rounded-lg border border-rose-500/30 p-1 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
                         title="Delete Provider"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -1586,7 +1601,7 @@ export function AdminProvidersTab() {
             })}
             {providers.length === 0 && (
               <tr>
-                <td colSpan={7} className="p-6 text-center text-slate-400">
+                <td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-400">
                   No external providers connected yet. Add any standard SMM API v2 provider above.
                 </td>
               </tr>
@@ -1596,20 +1611,20 @@ export function AdminProvidersTab() {
       </div>
 
       {browseProvider && (
-        <div className="rounded-2xl border border-indigo-500/40 bg-slate-900/90 p-4 space-y-4 text-xs">
+        <div className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900/90 p-4 space-y-4 text-xs shadow-sm dark:shadow-none">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="font-bold text-sm">
+              <h3 className="font-bold text-sm text-slate-900 dark:text-white">
                 Remote Services — {browseProvider.name} ({filteredRemote.length} shown / {remoteServices.length} total)
               </h3>
-              <p className="text-slate-400 text-[11px]">
+              <p className="text-slate-600 dark:text-slate-400 text-[11px]">
                 Choose markup %, category mode, and services to import directly into your StarproSMM catalog.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setBrowseProvider(null)}
-              className="rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               Close
             </button>
@@ -1620,12 +1635,12 @@ export function AdminProvidersTab() {
               placeholder="Search ID, name, category..."
               value={remoteSearch}
               onChange={(e) => setRemoteSearch(e.target.value)}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             />
             <select
               value={remoteCategory}
               onChange={(e) => setRemoteCategory(e.target.value)}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="all">All Remote Categories ({remoteCategories.length})</option>
               {remoteCategories.map((c) => (
@@ -1637,40 +1652,40 @@ export function AdminProvidersTab() {
             <select
               value={marginType}
               onChange={(e) => setMarginType(e.target.value as 'percentage' | 'fixed')}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="percentage">Markup %</option>
               <option value="fixed">Fixed Margin ($)</option>
             </select>
             {marginType === 'fixed' ? (
-              <div className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
-                <span className="text-slate-400 whitespace-nowrap">+$</span>
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5">
+                <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">+$</span>
                 <input
                   type="number"
                   min="0"
                   step="0.01"
                   value={fixedMargin}
                   onChange={(e) => setFixedMargin(e.target.value)}
-                  className="w-full bg-transparent text-white focus:outline-none"
+                  className="w-full bg-transparent text-slate-900 dark:text-white focus:outline-none"
                 />
               </div>
             ) : (
-              <div className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
-                <span className="text-slate-400 whitespace-nowrap">Markup %</span>
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5">
+                <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">Markup %</span>
                 <input
                   type="number"
                   min="0"
                   step="1"
                   value={markupPct}
                   onChange={(e) => setMarkupPct(e.target.value)}
-                  className="w-full bg-transparent text-white focus:outline-none"
+                  className="w-full bg-transparent text-slate-900 dark:text-white focus:outline-none"
                 />
               </div>
             )}
             <select
               value={targetCategory}
               onChange={(e) => setTargetCategory(e.target.value)}
-              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
             >
               <option value="auto">Auto-create Categories</option>
               {categories.map((c) => (
@@ -1692,23 +1707,23 @@ export function AdminProvidersTab() {
                 type="button"
                 disabled={importing || remoteServices.length === 0}
                 onClick={() => void importServices(true)}
-                className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap"
+                className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap"
               >
                 Import All
               </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-y border-slate-800 py-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-y border-slate-200 dark:border-slate-800 py-2">
             <div className="flex flex-wrap items-center gap-4">
               <button
                 type="button"
                 onClick={selectAllFiltered}
-                className="inline-flex items-center gap-1.5 text-cyan-300 hover:underline font-medium"
+                className="inline-flex items-center gap-1.5 text-cyan-700 dark:text-cyan-300 hover:underline font-medium"
               >
                 <CheckSquare className="h-3.5 w-3.5" /> Toggle Select Filtered (max 500)
               </button>
-              <label className="inline-flex items-center gap-1.5 text-slate-300">
+              <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={syncPrice}
@@ -1716,7 +1731,7 @@ export function AdminProvidersTab() {
                 />
                 Auto-sync price on provider sync
               </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-300">
+              <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={lockCustomPrices}
@@ -1724,7 +1739,7 @@ export function AdminProvidersTab() {
                 />
                 Lock imported retail prices
               </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-300">
+              <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   checked={updateExisting}
@@ -1735,9 +1750,9 @@ export function AdminProvidersTab() {
             </div>
           </div>
 
-          <div className="max-h-96 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80">
+          <div className="max-h-96 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80">
             <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-slate-950 border-b border-slate-800 text-slate-400">
+              <thead className="sticky top-0 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="p-2.5 w-8"></th>
                   <th className="p-2.5">Remote ID</th>
@@ -1747,7 +1762,7 @@ export function AdminProvidersTab() {
                   <th className="p-2.5">Min / Max</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
                 {filteredRemote.slice(0, 300).map((s) => {
                   const checked = selectedIds.has(s.service);
                   const already = importedIds.has(s.service);
@@ -1759,34 +1774,34 @@ export function AdminProvidersTab() {
                     <tr
                       key={s.service}
                       onClick={() => toggleSelect(s.service)}
-                      className={`cursor-pointer hover:bg-slate-900/80 ${checked ? 'bg-indigo-500/10' : ''}`}
+                      className={`cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-900/80 ${checked ? 'bg-indigo-500/10' : ''}`}
                     >
                       <td className="p-2.5">
                         {checked ? (
-                          <CheckSquare className="h-4 w-4 text-cyan-400" />
+                          <CheckSquare className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
                         ) : (
-                          <Square className="h-4 w-4 text-slate-600" />
+                          <Square className="h-4 w-4 text-slate-400 dark:text-slate-600" />
                         )}
                       </td>
-                      <td className="p-2.5 font-mono text-slate-300">#{s.service}</td>
+                      <td className="p-2.5 font-mono text-slate-700 dark:text-slate-300">#{s.service}</td>
                       <td className="p-2.5">
-                        <div className="font-medium text-slate-100 flex items-center gap-2">
+                        <div className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-2">
                           <span>{s.name}</span>
                           {already && (
-                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
+                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
                               Imported
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-400">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           {s.category} • {s.raw_type}
                         </div>
                       </td>
-                      <td className="p-2.5 font-mono text-slate-300">${s.rate.toFixed(4)}</td>
-                      <td className="p-2.5 font-mono font-semibold text-cyan-300">
+                      <td className="p-2.5 font-mono text-slate-700 dark:text-slate-300">${s.rate.toFixed(4)}</td>
+                      <td className="p-2.5 font-mono font-semibold text-cyan-700 dark:text-cyan-300">
                         ${previewPrice.toFixed(4)}
                       </td>
-                      <td className="p-2.5 text-slate-400">
+                      <td className="p-2.5 text-slate-500 dark:text-slate-400">
                         {s.min} – {s.max}
                       </td>
                     </tr>
@@ -1794,7 +1809,7 @@ export function AdminProvidersTab() {
                 })}
                 {filteredRemote.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="p-6 text-center text-slate-400">
+                    <td colSpan={6} className="p-6 text-center text-slate-500 dark:text-slate-400">
                       No remote services match your filter.
                     </td>
                   </tr>
@@ -1803,7 +1818,7 @@ export function AdminProvidersTab() {
             </table>
           </div>
           {filteredRemote.length > 300 && (
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
               Showing first 300 matching services. Filter by category or search to narrow results.
             </div>
           )}
@@ -1817,8 +1832,10 @@ export function AdminOrdersTab() {
   const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
   const [tasks, setTasks] = useState<Array<Record<string, unknown>>>([]);
   const [status, setStatus] = useState('all');
+  const [search, setSearch] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [inspectOrder, setInspectOrder] = useState<Record<string, unknown> | null>(null);
   const [editOrder, setEditOrder] = useState<{
     id: number;
     status: string;
@@ -1827,16 +1844,19 @@ export function AdminOrdersTab() {
     quantity: number;
   } | null>(null);
 
-  async function load() {
+  async function load(qOverride?: string) {
     try {
+      const qVal = (qOverride !== undefined ? qOverride : search).trim();
       const [o, t] = await Promise.all([
-        apiFetch<{ orders: typeof orders }>(`/api/admin/orders?status=${status}`),
+        apiFetch<{ orders: typeof orders }>(
+          `/api/admin/orders?status=${encodeURIComponent(status)}&q=${encodeURIComponent(qVal)}`
+        ),
         apiFetch<{ tasks: typeof tasks }>('/api/admin/tasks'),
       ]);
       setOrders(o.orders);
       setTasks(t.tasks);
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load orders.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load bookings.' });
     }
   }
 
@@ -1851,10 +1871,10 @@ export function AdminOrdersTab() {
         method: 'PUT',
         body: JSON.stringify({ status: nextStatus }),
       });
-      setMsg({ ok: true, text: `Order #${id} marked ${nextStatus}.` });
+      setMsg({ ok: true, text: `Booking #${id} marked ${nextStatus}.` });
       await load();
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update order.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update booking.' });
     }
   }
 
@@ -1871,11 +1891,11 @@ export function AdminOrdersTab() {
           remains: Number(editOrder.remains || 0),
         }),
       });
-      setMsg({ ok: true, text: `Order #${editOrder.id} updated.` });
+      setMsg({ ok: true, text: `Booking #${editOrder.id} updated.` });
       setEditOrder(null);
       await load();
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to save order changes.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to save booking changes.' });
     }
   }
 
@@ -1891,7 +1911,7 @@ export function AdminOrdersTab() {
       }>('/api/admin/orders/sync-all', { method: 'POST' });
       setMsg({
         ok: true,
-        text: `Synced ${res.checked} active provider orders: ${res.updated} updated, ${res.refunded} refunded.${
+        text: `Synced ${res.checked} active provider bookings: ${res.updated} updated, ${res.refunded} refunded.${
           res.errors.length ? ` Warnings: ${res.errors.slice(0, 2).join('; ')}` : ''
         }`,
       });
@@ -1910,10 +1930,10 @@ export function AdminOrdersTab() {
         `/api/admin/orders/${id}/sync`,
         { method: 'POST' }
       );
-      setMsg({ ok: true, text: `Order #${id} synced (${res.updated ? 'status updated' : 'no change'}).` });
+      setMsg({ ok: true, text: `Booking #${id} synced (${res.updated ? 'status updated' : 'no change'}).` });
       await load();
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Order sync failed.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Booking sync failed.' });
     }
   }
 
@@ -1923,10 +1943,10 @@ export function AdminOrdersTab() {
       const res = await apiFetch<{ providerOrderId?: string }>(`/api/admin/orders/${id}/resend`, {
         method: 'POST',
       });
-      setMsg({ ok: true, text: `Order #${id} dispatched to provider (Remote #${res.providerOrderId}).` });
+      setMsg({ ok: true, text: `Booking #${id} dispatched to provider (Remote #${res.providerOrderId}).` });
       await load();
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to dispatch order.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to dispatch booking.' });
     }
   }
 
@@ -1944,8 +1964,8 @@ export function AdminOrdersTab() {
         ok: true,
         text:
           resolution === 'refund'
-            ? `Order #${id} reconciled & refunded ($${Number(res.refunded_amount || 0).toFixed(4)}).`
-            : `Order #${id} retried (Remote #${res.providerOrderId || 'pending'}).`,
+            ? `Booking #${id} reconciled & refunded ($${Number(res.refunded_amount || 0).toFixed(4)}).`
+            : `Booking #${id} retried (Remote #${res.providerOrderId || 'pending'}).`,
       });
       await load();
     } catch (err) {
@@ -1973,21 +1993,50 @@ export function AdminOrdersTab() {
         <div
           className={`rounded-xl border p-3 text-xs ${
             msg.ok
-              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-              : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+              ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
           }`}
         >
           {msg.text}
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-bold">Orders Queue</h2>
-        <div className="flex items-center gap-2">
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-bold text-slate-900 dark:text-white">All Website Bookings & Customer Details</h2>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Showing {orders.length} booking record(s) with buyer identity, target link, quantity, and live status.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void load();
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="ID, username, email, link..."
+                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-white w-56"
+              />
+            </div>
+            <button
+              type="submit"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              Search
+            </button>
+          </form>
           <button
             type="button"
             disabled={syncing}
             onClick={() => void syncAllOrders()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
             {syncing ? 'Syncing...' : 'Sync Provider Orders'}
@@ -1995,7 +2044,7 @@ export function AdminOrdersTab() {
           <select
             value={status}
             onChange={(e) => setStatus(e.target.value)}
-            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-white"
           >
             {['all', 'pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map(
               (s) => (
@@ -2007,47 +2056,70 @@ export function AdminOrdersTab() {
           </select>
         </div>
       </div>
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 text-slate-400">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
             <tr>
-              <th className="p-3">ID</th>
-              <th className="p-3">User</th>
-              <th className="p-3">Service</th>
-              <th className="p-3">Qty</th>
+              <th className="p-3">Booking</th>
+              <th className="p-3">Customer Details</th>
+              <th className="p-3">Service & Target Link</th>
+              <th className="p-3">Qty / Rem</th>
               <th className="p-3">Charge</th>
               <th className="p-3">Provider Ref</th>
               <th className="p-3">Status</th>
-              <th className="p-3">Update</th>
+              <th className="p-3">Actions</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {orders.map((o) => {
               const orderId = Number(o.id);
               const hasRemote = Boolean(o.provider_order_id);
               const hasProvider = Boolean(o.provider_id);
+              const fullName = [o.user_first_name, o.user_last_name].filter(Boolean).join(' ').trim();
               return (
-                <tr key={orderId}>
-                  <td className="p-3 font-mono">#{orderId}</td>
-                  <td className="p-3">{String(o.username)}</td>
-                  <td className="p-3 max-w-[180px]">
-                    <div className="truncate">{String(o.service_name)}</div>
+                <tr key={orderId} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                  <td className="p-3 whitespace-nowrap">
+                    <div className="font-mono font-semibold text-slate-900 dark:text-white">#{orderId}</div>
+                    <div className="text-[10px] text-slate-500 tabular-nums">
+                      {String(o.created_at || '').slice(0, 16)}
+                    </div>
+                  </td>
+                  <td className="p-3 max-w-[200px]">
+                    <div className="font-semibold text-slate-900 dark:text-white truncate">{String(o.username)}</div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">{String(o.user_email || '')}</div>
+                    {(fullName || Boolean(o.user_phone)) && (
+                      <div className="text-[10px] text-slate-500 truncate">
+                        {[fullName, o.user_phone ? String(o.user_phone) : ''].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                  </td>
+                  <td className="p-3 max-w-[220px]">
+                    <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{String(o.service_name)}</div>
+                    <div className="text-[11px] text-indigo-600 dark:text-cyan-400 truncate font-mono" title={String(o.link || '')}>
+                      {String(o.link || '')}
+                    </div>
                     {Boolean(o.error_message) && (
-                      <div className="text-[10px] text-rose-400 truncate" title={String(o.error_message)}>
+                      <div className="text-[10px] text-rose-600 dark:text-rose-400 truncate" title={String(o.error_message)}>
                         {String(o.error_message)}
                       </div>
                     )}
                   </td>
-                  <td className="p-3">{String(o.quantity)}</td>
-                  <td className="p-3">${Number(o.charge).toFixed(4)}</td>
-                  <td className="p-3 font-mono text-[11px] text-slate-300">
+                  <td className="p-3 tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
+                    <div>{Number(o.quantity).toLocaleString()}</div>
+                    <div className="text-[10px] text-slate-500">Rem: {Number(o.remains ?? 0).toLocaleString()}</div>
+                  </td>
+                  <td className="p-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-300 font-semibold">
+                    ${Number(o.charge).toFixed(4)}
+                  </td>
+                  <td className="p-3 font-mono text-[11px] text-slate-700 dark:text-slate-300">
                     {hasRemote ? (
                       <div className="flex items-center gap-1.5">
                         <span>#{String(o.provider_order_id)}</span>
                         <button
                           type="button"
                           onClick={() => void syncSingleOrder(orderId)}
-                          className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-cyan-300 hover:bg-slate-800"
+                          className="rounded border border-slate-300 dark:border-slate-700 px-1.5 py-0.5 text-[10px] text-indigo-600 dark:text-cyan-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
                           Sync
                         </button>
@@ -2056,11 +2128,11 @@ export function AdminOrdersTab() {
                       <div className="flex flex-wrap items-center gap-1">
                         {o.dispatch_state === 'pending_reconciliation' && (
                           <>
-                            <span className="text-[10px] text-amber-300 block w-full">Needs reconciliation</span>
+                            <span className="text-[10px] text-amber-600 dark:text-amber-300 block w-full">Needs reconciliation</span>
                             <button
                               type="button"
                               onClick={() => void reconcileOrder(orderId, 'refund')}
-                              className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                              className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
                             >
                               Refund
                             </button>
@@ -2069,7 +2141,7 @@ export function AdminOrdersTab() {
                         <button
                           type="button"
                           onClick={() => void resendOrder(orderId)}
-                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300 hover:bg-amber-500/20"
+                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300 hover:bg-amber-500/20"
                         >
                           <Send className="h-2.5 w-2.5" /> Resend
                         </button>
@@ -2083,10 +2155,18 @@ export function AdminOrdersTab() {
                   </td>
                   <td className="p-3">
                     <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setInspectOrder(o)}
+                        title="View Booking & Customer Details"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 p-1 text-indigo-600 dark:text-cyan-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                      </button>
                       <select
                         value={String(o.status)}
                         onChange={(e) => void setOrderStatus(orderId, e.target.value)}
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-white"
                       >
                         {['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map(
                           (s) => (
@@ -2108,7 +2188,7 @@ export function AdminOrdersTab() {
                           })
                         }
                         title="Edit Counts & Remains"
-                        className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 p-1 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
@@ -2117,27 +2197,121 @@ export function AdminOrdersTab() {
                 </tr>
               );
             })}
+            {orders.length === 0 && (
+              <tr>
+                <td colSpan={8} className="p-6 text-center text-slate-500 dark:text-slate-400">
+                  No bookings match the current filter.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
 
+      {inspectOrder && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 space-y-4 text-xs shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Booking #{String(inspectOrder.id)} & Customer Details
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Created {String(inspectOrder.created_at || '')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectOrder(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-white mb-1">Customer Profile</div>
+                <div><span className="text-slate-500">Username:</span> <span className="font-medium text-slate-900 dark:text-slate-100">{String(inspectOrder.username)}</span></div>
+                <div><span className="text-slate-500">Email:</span> <span className="font-medium text-slate-900 dark:text-slate-100">{String(inspectOrder.user_email || '—')}</span></div>
+                <div>
+                  <span className="text-slate-500">Full Name:</span>{' '}
+                  <span className="text-slate-800 dark:text-slate-200">
+                    {[inspectOrder.user_first_name, inspectOrder.user_last_name].filter(Boolean).join(' ').trim() || '—'}
+                  </span>
+                </div>
+                <div><span className="text-slate-500">Phone:</span> <span className="text-slate-800 dark:text-slate-200">{String(inspectOrder.user_phone || '—')}</span></div>
+                <div><span className="text-slate-500">Wallet Balance:</span> <span className="font-mono text-emerald-600 dark:text-emerald-300 font-semibold">${Number(inspectOrder.user_balance || 0).toFixed(2)}</span></div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-white mb-1">Booking Summary</div>
+                <div><span className="text-slate-500">Service:</span> <span className="font-medium text-slate-900 dark:text-slate-100">{String(inspectOrder.service_name)}</span></div>
+                <div><span className="text-slate-500">Category:</span> <span className="text-slate-800 dark:text-slate-200">{String(inspectOrder.category_name || '—')}</span></div>
+                <div><span className="text-slate-500">Qty / Start / Rem:</span> <span className="font-mono text-slate-900 dark:text-slate-100">{Number(inspectOrder.quantity)} / {Number(inspectOrder.start_count ?? 0)} / {Number(inspectOrder.remains ?? 0)}</span></div>
+                <div><span className="text-slate-500">Charge:</span> <span className="font-mono text-emerald-600 dark:text-emerald-300 font-semibold">${Number(inspectOrder.charge || 0).toFixed(4)}</span></div>
+                <div className="flex items-center gap-1.5"><span className="text-slate-500">Status:</span> <StatusBadge status={String(inspectOrder.status)} /></div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5">
+              <div className="font-semibold text-slate-900 dark:text-white">Target Link / URL</div>
+              <div className="flex items-center justify-between gap-2 break-all font-mono text-[11px] text-indigo-600 dark:text-cyan-300">
+                <span>{String(inspectOrder.link || '—')}</span>
+                {toSafeExternalUrl(String(inspectOrder.link || '')) && (
+                  <a
+                    href={toSafeExternalUrl(String(inspectOrder.link || ''))}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 shrink-0 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Open <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+              {Boolean(inspectOrder.comments) && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500 mb-1">Custom Comments:</div>
+                  <pre className="whitespace-pre-wrap text-[11px] text-slate-700 dark:text-slate-300">{String(inspectOrder.comments)}</pre>
+                </div>
+              )}
+              {Boolean(inspectOrder.error_message) && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-rose-600 dark:text-rose-400">
+                  Dispatch Error: {String(inspectOrder.error_message)}
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setInspectOrder(null)}
+                className="rounded-xl brand-btn px-4 py-2 font-semibold text-white"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {editOrder && (
-        <form onSubmit={saveOrderDetails} className="rounded-2xl border border-indigo-500/40 bg-slate-900 p-4 space-y-3 text-xs">
+        <form onSubmit={saveOrderDetails} className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
           <div className="flex items-center justify-between">
-            <span className="font-bold text-sm">
-              Edit Order #{editOrder.id} (Qty: {editOrder.quantity.toLocaleString()})
+            <span className="font-bold text-sm text-slate-900 dark:text-white">
+              Edit Booking #{editOrder.id} (Qty: {editOrder.quantity.toLocaleString()})
             </span>
-            <button type="button" onClick={() => setEditOrder(null)} className="text-slate-400 hover:text-white">
+            <button type="button" onClick={() => setEditOrder(null)} className="text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white">
               <X className="h-4 w-4" />
             </button>
           </div>
           <div className="grid sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-slate-400 mb-1">Status</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Status</label>
               <select
                 value={editOrder.status}
                 onChange={(e) => setEditOrder({ ...editOrder, status: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               >
                 {['pending', 'processing', 'in_progress', 'completed', 'partial', 'canceled', 'refunded'].map((s) => (
                   <option key={s} value={s}>{s}</option>
@@ -2145,49 +2319,49 @@ export function AdminOrdersTab() {
               </select>
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Start Count</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Start Count</label>
               <input
                 type="number"
                 min={0}
                 value={editOrder.start_count}
                 onChange={(e) => setEditOrder({ ...editOrder, start_count: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Remains (max {editOrder.quantity})</label>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Remains (max {editOrder.quantity})</label>
               <input
                 type="number"
                 min={0}
                 max={editOrder.quantity}
                 value={editOrder.remains}
                 onChange={(e) => setEditOrder({ ...editOrder, remains: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
               />
             </div>
           </div>
           <div className="flex gap-2">
-            <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save Order</button>
-            <button type="button" onClick={() => setEditOrder(null)} className="rounded-xl border border-slate-700 px-4 py-1.5">Cancel</button>
+            <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save Booking</button>
+            <button type="button" onClick={() => setEditOrder(null)} className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-1.5 text-slate-700 dark:text-slate-200">Cancel</button>
           </div>
         </form>
       )}
 
       {tasks.length > 0 && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-2">
-          <h3 className="font-semibold text-sm">Refill & Cancel Tasks</h3>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4 space-y-2 shadow-sm dark:shadow-none">
+          <h3 className="font-semibold text-sm text-slate-900 dark:text-white">Refill & Cancel Tasks</h3>
           {tasks.map((t) => (
             <div
               key={String(t.id)}
-              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-2 text-xs"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 pt-2 text-xs"
             >
               <div>
-                <span>
-                  #{String(t.id)} • {String(t.task_type).toUpperCase()} for Order #{String(t.order_id)} (
+                <span className="text-slate-800 dark:text-slate-200">
+                  #{String(t.id)} • {String(t.task_type).toUpperCase()} for Booking #{String(t.order_id)} (
                   {String(t.username)})
                 </span>
                 {Boolean(t.note) && (
-                  <div className="text-[11px] text-slate-400 mt-0.5">{String(t.note)}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{String(t.note)}</div>
                 )}
               </div>
               <div className="flex items-center gap-2">
@@ -2195,21 +2369,21 @@ export function AdminOrdersTab() {
                 <button
                   type="button"
                   onClick={() => void setTaskStatus(Number(t.id), 'approved')}
-                  className="rounded border border-cyan-500/40 px-2 py-0.5 text-cyan-300"
+                  className="rounded border border-cyan-500/40 px-2 py-0.5 text-cyan-700 dark:text-cyan-300"
                 >
                   Approve & Send
                 </button>
                 <button
                   type="button"
                   onClick={() => void setTaskStatus(Number(t.id), 'completed')}
-                  className="rounded border border-emerald-500/40 px-2 py-0.5 text-emerald-300"
+                  className="rounded border border-emerald-500/40 px-2 py-0.5 text-emerald-700 dark:text-emerald-300"
                 >
                   Complete
                 </button>
                 <button
                   type="button"
                   onClick={() => void setTaskStatus(Number(t.id), 'rejected')}
-                  className="rounded border border-rose-500/40 px-2 py-0.5 text-rose-300"
+                  className="rounded border border-rose-500/40 px-2 py-0.5 text-rose-700 dark:text-rose-300"
                 >
                   Reject
                 </button>

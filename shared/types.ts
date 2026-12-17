@@ -94,3 +94,10 @@ export interface SafeUser {
   last_login_at: string | null;
   created_at: string;
 }
+
+export interface AdminInstallStatus {
+  locked: boolean;
+  single_slot_remaining: 0 | 1;
+  requires_token: boolean;
+}
+

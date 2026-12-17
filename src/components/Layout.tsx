@@ -21,6 +21,9 @@ import {
   HelpCircle,
   Sparkles,
   Wrench,
+  Sun,
+  Moon,
+  ShieldCheck,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
@@ -31,6 +34,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const {
     site,
     user,
+    adminInstall,
+    themeMode,
+    toggleThemeMode,
     currencies,
     activeCurrency,
     setActiveCurrencyCode,
@@ -43,7 +49,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
 
   const isAdmin = user?.role === 'superadmin' || user?.role === 'staff';
-  const isLight = site?.theme_mode === 'light';
+  const adminFooterTarget = adminInstall.single_slot_remaining === 1 ? '/admin/install' : '/admin';
+  const adminFooterLabel = adminInstall.single_slot_remaining === 1 ? 'Admin Sign Up' : 'Admin Login';
 
   async function handleLogout() {
     await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -59,21 +66,42 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   if (site?.maintenance_mode && !isAdmin) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <div className="max-w-md w-full rounded-2xl border border-slate-800 bg-slate-900/90 p-8 text-center space-y-4">
-          <div className="mx-auto h-12 w-12 rounded-xl brand-btn flex items-center justify-center">
-            <Wrench className="h-6 w-6 text-white" />
-          </div>
-          <h1 className="text-2xl font-bold">{site.site_name} is Under Maintenance</h1>
-          <p className="text-slate-400 text-sm">
-            We are upgrading our infrastructure to serve you faster. Please check back shortly.
-          </p>
-          <div className="pt-2">
-            <Link to="/admin" className="text-xs text-cyan-400 hover:underline">
-              Administrator Sign In
-            </Link>
+      <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-8 text-center space-y-4 shadow-sm">
+            <div className="mx-auto h-12 w-12 rounded-xl brand-btn flex items-center justify-center">
+              <Wrench className="h-6 w-6 text-white" />
+            </div>
+            <h1 className="text-2xl font-bold">{site.site_name} is Under Maintenance</h1>
+            <p className="text-slate-600 dark:text-slate-400 text-sm">
+              We are upgrading our infrastructure to serve you faster. Please check back shortly.
+            </p>
           </div>
         </div>
+        <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-950 py-5 px-4 text-xs text-slate-600 dark:text-slate-400">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div>
+              &copy; {new Date().getFullYear()} {site?.footer_text || 'StarproSMM. All rights reserved.'}
+            </div>
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={toggleThemeMode}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 hover:bg-slate-100 dark:hover:bg-slate-900 whitespace-nowrap transition"
+              >
+                {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                <span>{themeMode === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+              </button>
+              <Link
+                to={adminFooterTarget}
+                className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-cyan-400 font-medium whitespace-nowrap transition"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>{adminFooterLabel}</span>
+              </Link>
+            </div>
+          </div>
+        </footer>
       </div>
     );
   }
@@ -98,24 +126,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
     : [];
 
   return (
-    <div
-      className={`min-h-screen flex flex-col ${
-        isLight ? 'bg-slate-50 text-slate-900' : 'bg-slate-950 text-slate-100'
-      }`}
-    >
-      {/* Top Navbar */}
-      <header
-        className={`sticky top-0 z-40 border-b backdrop-blur-md ${
-          isLight ? 'bg-white/90 border-slate-200' : 'bg-slate-950/90 border-slate-800/80'
-        }`}
-      >
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200">
+      {/* Top Navbar (zero admin links per footer-only constraint) */}
+      <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             {user && (
               <button
                 type="button"
                 onClick={() => setSidebarOpen((v) => !v)}
-                className="lg:hidden p-2 rounded-lg border border-slate-700/60 hover:bg-slate-800/60"
+                className="lg:hidden p-2 rounded-lg border border-slate-300 dark:border-slate-700/60 hover:bg-slate-100 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-200"
                 aria-label="Toggle navigation"
               >
                 {sidebarOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
@@ -129,45 +149,51 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   className="h-9 max-w-[175px] object-contain"
                 />
               ) : (
-                <span className="text-xl font-extrabold brand-text">
+                <span className="text-xl font-extrabold brand-text whitespace-nowrap">
                   {site?.site_name || 'StarproSMM'}
                 </span>
               )}
             </Link>
           </div>
 
-          <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
-            <Link to="/services" className="hover:text-cyan-400 transition">
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-700 dark:text-slate-200">
+            <Link to="/services" className="hover:text-indigo-600 dark:hover:text-cyan-400 transition whitespace-nowrap">
               Services
             </Link>
             {modules.api_v2 !== false && (
-              <Link to="/api-docs" className="hover:text-cyan-400 transition">
+              <Link to="/api-docs" className="hover:text-indigo-600 dark:hover:text-cyan-400 transition whitespace-nowrap">
                 API
               </Link>
             )}
             {modules.blog !== false && (
-              <Link to="/blog" className="hover:text-cyan-400 transition">
+              <Link to="/blog" className="hover:text-indigo-600 dark:hover:text-cyan-400 transition whitespace-nowrap">
                 Blog
               </Link>
             )}
-            <Link to="/faq" className="hover:text-cyan-400 transition">
+            <Link to="/faq" className="hover:text-indigo-600 dark:hover:text-cyan-400 transition whitespace-nowrap">
               FAQ
             </Link>
-            <Link to="/terms" className="hover:text-cyan-400 transition">
+            <Link to="/terms" className="hover:text-indigo-600 dark:hover:text-cyan-400 transition whitespace-nowrap">
               Terms
             </Link>
           </nav>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleThemeMode}
+              title={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 transition shrink-0"
+            >
+              {themeMode === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-indigo-600" />}
+            </button>
+
             <select
               aria-label="Currency"
               value={activeCurrency.code}
               onChange={(e) => setActiveCurrencyCode(e.target.value)}
-              className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
-                isLight
-                  ? 'bg-slate-100 border-slate-300 text-slate-900'
-                  : 'bg-slate-900 border-slate-700 text-slate-200'
-              }`}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-200 px-2.5 py-1.5 text-xs font-medium shrink-0"
             >
               {currencies.map((c) => (
                 <option key={c.code} value={c.code}>
@@ -180,30 +206,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <>
                 <Link
                   to="/add-funds"
-                  className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 transition"
+                  className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition whitespace-nowrap shrink-0"
                 >
                   {formatMoney(user.balance)}
                 </Link>
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="p-2 rounded-lg border border-slate-700/60 hover:bg-slate-800/70 text-slate-400 hover:text-rose-400 transition"
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700/60 hover:bg-slate-100 dark:hover:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:text-rose-500 dark:hover:text-rose-400 transition shrink-0"
                   title="Sign out"
                 >
                   <LogOut className="h-4 w-4" />
                 </button>
               </>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <Link
                   to="/login"
-                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-semibold hover:bg-slate-800/60 transition"
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/60 transition whitespace-nowrap"
                 >
                   Sign In
                 </Link>
                 <Link
                   to="/signup"
-                  className="rounded-lg brand-btn px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:opacity-95 transition"
+                  className="rounded-lg brand-btn px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:opacity-95 transition whitespace-nowrap"
                 >
                   Sign Up
                 </Link>
@@ -219,18 +245,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <aside
             className={`${
               sidebarOpen ? 'fixed inset-y-16 left-0 z-30 w-64 p-4' : 'hidden'
-            } lg:block lg:static lg:w-60 shrink-0 ${
-              isLight ? 'bg-white lg:bg-transparent' : 'bg-slate-950 lg:bg-transparent'
-            }`}
+            } lg:block lg:static lg:w-60 shrink-0 bg-slate-50 dark:bg-slate-950 lg:bg-transparent`}
           >
-            <div
-              className={`rounded-2xl border p-3 space-y-1 ${
-                isLight ? 'bg-white border-slate-200' : 'bg-slate-900/70 border-slate-800/80'
-              }`}
-            >
-              <div className="px-3 py-2 mb-2 border-b border-slate-800/60">
-                <div className="text-xs text-slate-400">Signed in as</div>
-                <div className="font-semibold truncate">{user.username}</div>
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-3 space-y-1 shadow-sm dark:shadow-none">
+              <div className="px-3 py-2 mb-2 border-b border-slate-200 dark:border-slate-800/60">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Signed in as</div>
+                <div className="font-semibold truncate text-slate-900 dark:text-slate-100">{user.username}</div>
               </div>
               {navItems.map((item) => {
                 const Icon = item.icon;
@@ -243,14 +263,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
                       `flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium transition ${
                         isActive
                           ? 'brand-btn text-white shadow-sm'
-                          : isLight
-                          ? 'text-slate-700 hover:bg-slate-100'
-                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-white'
                       }`
                     }
                   >
                     <Icon className="h-4 w-4 shrink-0" />
-                    <span>{item.label}</span>
+                    <span className="truncate">{item.label}</span>
                   </NavLink>
                 );
               })}
@@ -260,12 +278,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         <main className="flex-1 min-w-0">
           {bootError && (
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200">
               <span>{bootError}</span>
               <button
                 type="button"
                 onClick={() => void refreshAll()}
-                className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1 font-semibold text-amber-100 hover:bg-amber-500/30 transition"
+                className="rounded-lg border border-amber-500/40 bg-amber-500/20 px-3 py-1 font-semibold text-amber-900 dark:text-amber-100 hover:bg-amber-500/30 transition"
               >
                 Retry Connection
               </button>
@@ -276,31 +294,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </div>
 
       {/* Footer */}
-      <footer
-        className={`border-t py-6 text-xs ${
-          isLight
-            ? 'bg-white border-slate-200 text-slate-600'
-            : 'bg-slate-950 border-slate-800/80 text-slate-400'
-        }`}
-      >
+      <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-950 py-6 text-xs text-slate-600 dark:text-slate-400">
         <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div>
             &copy; {new Date().getFullYear()} {site?.footer_text || 'StarproSMM. All rights reserved.'}
           </div>
           <div className="flex flex-wrap items-center gap-4">
-            <Link to="/faq" className="inline-flex items-center gap-1 hover:text-cyan-400">
+            <Link to="/faq" className="inline-flex items-center gap-1 hover:text-indigo-600 dark:hover:text-cyan-400 whitespace-nowrap">
               <HelpCircle className="h-3.5 w-3.5" /> FAQ
             </Link>
-            <Link to="/terms" className="inline-flex items-center gap-1 hover:text-cyan-400">
+            <Link to="/terms" className="inline-flex items-center gap-1 hover:text-indigo-600 dark:hover:text-cyan-400 whitespace-nowrap">
               <FileText className="h-3.5 w-3.5" /> Terms
             </Link>
             {modules.blog !== false && (
-              <Link to="/blog" className="inline-flex items-center gap-1 hover:text-cyan-400">
+              <Link to="/blog" className="inline-flex items-center gap-1 hover:text-indigo-600 dark:hover:text-cyan-400 whitespace-nowrap">
                 <BookOpen className="h-3.5 w-3.5" /> Blog
               </Link>
             )}
             {site?.contact_email && (
-              <a href={`mailto:${site.contact_email}`} className="hover:text-cyan-400">
+              <a href={`mailto:${site.contact_email}`} className="hover:text-indigo-600 dark:hover:text-cyan-400">
                 {site.contact_email}
               </a>
             )}
@@ -309,7 +321,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 href={toSafeExternalUrl(site?.telegram_url)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hover:text-cyan-400"
+                className="hover:text-indigo-600 dark:hover:text-cyan-400"
               >
                 Telegram
               </a>
@@ -319,11 +331,26 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 href={toSafeExternalUrl(site?.whatsapp_url)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hover:text-cyan-400"
+                className="hover:text-indigo-600 dark:hover:text-cyan-400"
               >
                 WhatsApp
               </a>
             )}
+            <button
+              type="button"
+              onClick={toggleThemeMode}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 whitespace-nowrap transition"
+            >
+              {themeMode === 'dark' ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-indigo-600" />}
+              <span>{themeMode === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
+            </button>
+            <Link
+              to={adminFooterTarget}
+              className="inline-flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-cyan-400 whitespace-nowrap transition"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>{adminFooterLabel}</span>
+            </Link>
           </div>
         </div>
       </footer>

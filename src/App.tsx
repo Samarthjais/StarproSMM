@@ -26,7 +26,7 @@ import { AdminDashboard } from '@/pages/admin/AdminDashboard';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useApp();
-  if (loading) return <div className="py-12 text-center text-slate-400">Loading...</div>;
+  if (loading) return <div className="py-12 text-center text-slate-500 dark:text-slate-400">Loading...</div>;
   if (!user) return <Navigate to="/login" replace />;
   return <>{children}</>;
 }
@@ -35,7 +35,7 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useApp();
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 flex items-center justify-center text-sm">
         Loading Admin Console...
       </div>
     );

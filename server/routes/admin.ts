@@ -248,6 +248,27 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
     return;
   }
 
+  if (d.role === 'superadmin') {
+    const existingSuperRow = await req.db.queryOne<{ c: number | string }>(
+      "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
+    );
+    if (Number(existingSuperRow?.c || 0) >= 1) {
+      await logGuard(
+        req.db,
+        actor.id,
+        'second_superadmin_blocked',
+        'warning',
+        `Blocked attempt by "${actor.username}" to create a second Super Admin "${d.username}"`,
+        getClientIp(req)
+      );
+      res.status(403).json({
+        error: 'Only one Super Admin account is allowed on this website. The admin slot is permanently locked.',
+        locked: true,
+      });
+      return;
+    }
+  }
+
   const dup = await req.db.queryOne(
     'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
     [d.username, d.email]
@@ -359,6 +380,28 @@ adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
       error: 'Only an existing Super Admin can authorize or modify administrator accounts.',
     });
     return;
+  }
+
+  if (d.role === 'superadmin' && target.role !== 'superadmin') {
+    const otherSuper = await req.db.queryOne<{ c: number | string }>(
+      "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin' AND id != ?",
+      [targetId]
+    );
+    if (Number(otherSuper?.c || 0) >= 1) {
+      await logGuard(
+        req.db,
+        actor.id,
+        'second_superadmin_blocked',
+        'warning',
+        `Blocked attempt by "${actor.username}" to promote user #${targetId} to second Super Admin`,
+        getClientIp(req)
+      );
+      res.status(403).json({
+        error: 'Only one Super Admin account is allowed on this website. Cannot promote another user.',
+        locked: true,
+      });
+      return;
+    }
   }
 
   if (
@@ -1665,10 +1708,13 @@ adminRouter.get('/orders', requirePermission('orders'), async (req, res) => {
   const status = String(req.query.status || 'all');
   const q = String(req.query.q || '').trim().toLowerCase();
   let sql = `
-    SELECT o.*, u.username, s.name as service_name
+    SELECT o.*, u.username, u.email as user_email, u.first_name as user_first_name,
+           u.last_name as user_last_name, u.phone as user_phone, u.balance as user_balance,
+           u.status as user_status, s.name as service_name, c.name as category_name
     FROM orders o
     JOIN users u ON u.id = o.user_id
     JOIN services s ON s.id = o.service_id
+    LEFT JOIN categories c ON c.id = s.category_id
     WHERE 1=1
   `;
   const params: (string | number)[] = [];
@@ -1679,11 +1725,13 @@ adminRouter.get('/orders', requirePermission('orders'), async (req, res) => {
   if (q) {
     const numId = Number(q);
     if (Number.isInteger(numId) && numId > 0) {
-      sql += ' AND (o.id = ? OR LOWER(u.username) LIKE ? OR LOWER(o.link) LIKE ?)';
-      params.push(numId, `%${q}%`, `%${q}%`);
+      sql +=
+        ' AND (o.id = ? OR LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(s.name) LIKE ? OR LOWER(o.link) LIKE ?)';
+      params.push(numId, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
     } else {
-      sql += ' AND (LOWER(u.username) LIKE ? OR LOWER(o.link) LIKE ?)';
-      params.push(`%${q}%`, `%${q}%`);
+      sql +=
+        ' AND (LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(s.name) LIKE ? OR LOWER(o.link) LIKE ?)';
+      params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
     }
   }
   sql += ' ORDER BY o.id DESC LIMIT 250';

@@ -72,24 +72,24 @@ export function ServicesPage() {
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">Services Catalog</h1>
-          <p className="text-xs text-slate-400">Live rates per 1,000 units automatically updated from connected providers.</p>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Services Catalog</h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400">Live rates per 1,000 units automatically updated from connected providers.</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <div className="relative">
-            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
+            <Search className="h-4 w-4 text-slate-500 dark:text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search ID or service..."
-              className="rounded-xl border border-slate-700 bg-slate-900 pl-9 pr-3 py-2 text-xs focus:border-cyan-400 focus:outline-none"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-white focus:border-cyan-500 dark:focus:border-cyan-400 focus:outline-none"
             />
           </div>
           <select
             value={selectedCat}
             onChange={(e) => setSelectedCat(Number(e.target.value))}
-            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
           >
             <option value={0}>All Categories</option>
             {categories.map((c) => (
@@ -102,7 +102,7 @@ export function ServicesPage() {
             type="button"
             disabled={loading}
             onClick={() => void loadServices()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </button>
@@ -110,14 +110,14 @@ export function ServicesPage() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs sm:text-sm">
-          <thead className="border-b border-slate-800 text-slate-400 text-xs">
+          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 text-xs">
             <tr>
               <th className="p-3.5">ID</th>
               <th className="p-3.5">Service</th>
@@ -127,33 +127,33 @@ export function ServicesPage() {
               <th className="p-3.5 text-right">Action</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-800/70">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {filtered.map((s) => (
-              <tr key={s.id} className="hover:bg-slate-800/30">
-                <td className="p-3.5 font-mono tabular-nums text-xs text-slate-400">#{s.id}</td>
+              <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                <td className="p-3.5 font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">#{s.id}</td>
                 <td className="p-3.5">
-                  <div className="font-semibold">{s.name}</div>
-                  <div className="text-xs text-slate-400">{s.category_name}</div>
+                  <div className="font-semibold text-slate-900 dark:text-white">{s.name}</div>
+                  <div className="text-xs text-slate-600 dark:text-slate-400">{s.category_name}</div>
                   {s.description && <p className="text-xs text-slate-500 mt-1">{s.description}</p>}
                 </td>
-                <td className="p-3.5 text-right font-mono tabular-nums font-semibold text-cyan-300">
+                <td className="p-3.5 text-right font-mono tabular-nums font-semibold text-cyan-700 dark:text-cyan-300">
                   {formatMoney(s.rate_per_1000, 2)}
                 </td>
-                <td className="p-3.5 text-right font-mono tabular-nums text-xs text-slate-300">
+                <td className="p-3.5 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
                   {s.min_qty.toLocaleString()} – {s.max_qty.toLocaleString()}
                 </td>
                 <td className="p-3.5">
                   <div className="flex flex-wrap gap-1">
-                    <span className="rounded-md bg-indigo-500/15 text-indigo-300 px-2 py-0.5 text-[11px]">
+                    <span className="rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 text-[11px]">
                       {s.speed_badge}
                     </span>
                     {s.refill_enabled === 1 && (
-                      <span className="rounded-md bg-emerald-500/15 text-emerald-300 px-2 py-0.5 text-[11px]">
+                      <span className="rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px]">
                         Refill
                       </span>
                     )}
                     {s.dripfeed_enabled === 1 && (
-                      <span className="rounded-md bg-amber-500/15 text-amber-300 px-2 py-0.5 text-[11px]">
+                      <span className="rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 px-2 py-0.5 text-[11px]">
                         Drip-feed
                       </span>
                     )}
@@ -172,7 +172,7 @@ export function ServicesPage() {
             ))}
             {!loading && filtered.length === 0 && (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-400">
+                <td colSpan={6} className="p-8 text-center text-slate-500 dark:text-slate-400">
                   No matching services found.
                 </td>
               </tr>
@@ -198,18 +198,18 @@ export function CmsPage({ slug }: { slug: 'faq' | 'terms' }) {
 
   if (error) {
     return (
-      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-300">
+      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 text-sm text-rose-700 dark:text-rose-300">
         {error}
       </div>
     );
   }
-  if (!page) return <div className="py-12 text-center text-slate-400">Loading...</div>;
+  if (!page) return <div className="py-12 text-center text-slate-500 dark:text-slate-400">Loading...</div>;
 
   return (
-    <div className="max-w-3xl mx-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-6 sm:p-8 space-y-4">
-      <h1 className="text-2xl font-bold">{page.title}</h1>
+    <div className="max-w-3xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-6 sm:p-8 space-y-4 shadow-sm dark:shadow-none">
+      <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{page.title}</h1>
       <div
-        className="prose prose-invert max-w-none text-sm text-slate-300 space-y-3 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:text-white [&_h3]:pt-3 [&_code]:bg-slate-800 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded"
+        className="prose dark:prose-invert max-w-none text-sm text-slate-700 dark:text-slate-300 space-y-3 [&_h3]:text-base [&_h3]:font-semibold [&_h3]:text-slate-900 dark:[&_h3]:text-white [&_h3]:pt-3 [&_code]:bg-slate-100 dark:[&_code]:bg-slate-800 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded"
         dangerouslySetInnerHTML={{ __html: sanitizeHtml(page.content) }}
       />
     </div>
@@ -232,9 +232,9 @@ export function BlogPage() {
 
   return (
     <div className="space-y-5">
-      <h1 className="text-2xl font-bold">Blog & Platform Updates</h1>
+      <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Blog & Platform Updates</h1>
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
@@ -243,15 +243,15 @@ export function BlogPage() {
           <Link
             key={p.id}
             to={`/blog/${p.slug}`}
-            className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 hover:border-cyan-500/50 transition space-y-2"
+            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 hover:border-cyan-500/50 transition space-y-2 shadow-sm dark:shadow-none"
           >
             <div className="text-xs text-slate-500">{p.created_at.slice(0, 10)}</div>
-            <h2 className="text-lg font-bold">{p.title}</h2>
-            <p className="text-xs text-slate-400">{p.excerpt}</p>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">{p.title}</h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400">{p.excerpt}</p>
           </Link>
         ))}
         {!error && posts.length === 0 && (
-          <div className="text-xs text-slate-400">No published articles yet.</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">No published articles yet.</div>
         )}
       </div>
     </div>
@@ -278,25 +278,25 @@ export function BlogPostPage() {
 
   if (error) {
     return (
-      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 space-y-3 text-sm text-rose-300">
+      <div className="max-w-3xl mx-auto rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 space-y-3 text-sm text-rose-700 dark:text-rose-300">
         <div>{error}</div>
-        <Link to="/blog" className="inline-block text-xs text-cyan-400 hover:underline">
+        <Link to="/blog" className="inline-block text-xs text-cyan-700 dark:text-cyan-400 hover:underline">
           &larr; Back to Blog
         </Link>
       </div>
     );
   }
-  if (!post) return <div className="py-12 text-center text-slate-400">Loading...</div>;
+  if (!post) return <div className="py-12 text-center text-slate-500 dark:text-slate-400">Loading...</div>;
 
   return (
-    <div className="max-w-3xl mx-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-6 sm:p-8 space-y-4">
-      <Link to="/blog" className="text-xs text-cyan-400 hover:underline">
+    <div className="max-w-3xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-6 sm:p-8 space-y-4 shadow-sm dark:shadow-none">
+      <Link to="/blog" className="text-xs text-cyan-700 dark:text-cyan-400 hover:underline">
         &larr; Back to Blog
       </Link>
-      <h1 className="text-2xl font-bold">{post.title}</h1>
+      <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{post.title}</h1>
       <div className="text-xs text-slate-500">{post.created_at.slice(0, 10)}</div>
       <div
-        className="text-sm text-slate-300 space-y-3"
+        className="text-sm text-slate-700 dark:text-slate-300 space-y-3"
         dangerouslySetInnerHTML={{ __html: sanitizeHtml(post.content) }}
       />
     </div>
@@ -431,8 +431,8 @@ export function ApiDocsPage() {
             <Code2 className="h-5 w-5 text-white" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold">{site?.site_name || 'StarproSMM'} API v2 Documentation</h1>
-            <p className="text-xs text-slate-400">
+            <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{site?.site_name || 'StarproSMM'} API v2 Documentation</h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
               Production SMM Panel Reseller API • Standard POST JSON &amp; Form-Urlencoded
             </p>
           </div>
@@ -440,7 +440,7 @@ export function ApiDocsPage() {
         {user ? (
           <Link
             to="/account"
-            className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 whitespace-nowrap shrink-0"
+            className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 whitespace-nowrap shrink-0"
           >
             Manage API Keys &amp; Logs &rarr;
           </Link>
@@ -454,55 +454,55 @@ export function ApiDocsPage() {
         )}
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3 text-xs sm:text-sm">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3 text-xs sm:text-sm shadow-sm dark:shadow-none">
         <div className="grid sm:grid-cols-3 gap-4">
           <div>
-            <div className="text-slate-400 text-xs">API Endpoint</div>
+            <div className="text-slate-600 dark:text-slate-400 text-xs">API Endpoint</div>
             <div className="flex items-center gap-2 mt-1">
-              <code className="font-mono text-cyan-300 truncate">{endpoint}</code>
+              <code className="font-mono text-cyan-700 dark:text-cyan-300 truncate">{endpoint}</code>
               <button
                 type="button"
                 onClick={() => copySnippet('endpoint', endpoint)}
-                className="text-slate-400 hover:text-cyan-300 shrink-0"
+                className="text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300 shrink-0"
               >
-                {copiedId === 'endpoint' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedId === 'endpoint' ? <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               </button>
             </div>
           </div>
           <div>
-            <div className="text-slate-400 text-xs">HTTP Method &amp; Encoding</div>
-            <div className="font-mono text-xs mt-1 text-slate-200">
+            <div className="text-slate-600 dark:text-slate-400 text-xs">HTTP Method &amp; Encoding</div>
+            <div className="font-mono text-xs mt-1 text-slate-800 dark:text-slate-200">
               POST only • JSON or x-www-form-urlencoded
             </div>
           </div>
           <div>
-            <div className="text-slate-400 text-xs">Rate Limit &amp; Security</div>
-            <div className="font-mono text-xs mt-1 text-slate-200">
+            <div className="text-slate-600 dark:text-slate-400 text-xs">Rate Limit &amp; Security</div>
+            <div className="font-mono text-xs mt-1 text-slate-800 dark:text-slate-200">
               120 req/min per key • SHA-256 hashed
             </div>
           </div>
         </div>
         {user && (
-          <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div>
-              <span className="text-slate-400">Active Key Prefix: </span>
-              <code className="font-mono text-emerald-300">
+              <span className="text-slate-600 dark:text-slate-400">Active Key Prefix: </span>
+              <code className="font-mono text-emerald-700 dark:text-emerald-300">
                 {user.api_key_prefix || 'Not generated'}
               </code>
               <span className="ml-2 text-slate-500">
                 ({user.api_key_status === 'active' ? 'Active' : 'Generate or rotate in Account Console'})
               </span>
             </div>
-            <Link to="/account" className="text-cyan-300 hover:underline">
+            <Link to="/account" className="text-cyan-700 dark:text-cyan-300 hover:underline">
               Open Key Console
             </Link>
           </div>
         )}
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3 shadow-sm dark:shadow-none">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-bold text-sm">Client Integration Examples</h2>
+          <h2 className="font-bold text-sm text-slate-900 dark:text-white">Client Integration Examples</h2>
           <div className="flex items-center gap-1.5 text-xs">
             {(['curl', 'php', 'python'] as const).map((tab) => (
               <button
@@ -511,8 +511,8 @@ export function ApiDocsPage() {
                 onClick={() => setLang(tab)}
                 className={`rounded-lg px-3 py-1 font-mono uppercase ${
                   lang === tab
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                    : 'border border-slate-700 text-slate-400 hover:text-slate-200'
+                    ? 'bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 border border-cyan-500/40'
+                    : 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 {tab}
@@ -521,45 +521,45 @@ export function ApiDocsPage() {
             <button
               type="button"
               onClick={() => copySnippet(`code-${lang}`, clientSnippets[lang])}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              {copiedId === `code-${lang}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedId === `code-${lang}` ? <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
               Copy
             </button>
           </div>
         </div>
-        <pre className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs font-mono text-cyan-300 overflow-x-auto">
+        <pre className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-900 dark:bg-slate-950 p-4 text-xs font-mono text-cyan-300 overflow-x-auto">
           {clientSnippets[lang]}
         </pre>
       </div>
 
       <div className="space-y-4">
-        <h2 className="font-bold text-base">Supported API Actions</h2>
+        <h2 className="font-bold text-base text-slate-900 dark:text-white">Supported API Actions</h2>
         <div className="grid gap-4">
           {actions.map((act) => (
-            <div key={act.name} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3 text-xs">
+            <div key={act.name} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-3 text-xs shadow-sm dark:shadow-none">
               <div>
-                <h3 className="font-bold text-sm text-slate-100">{act.title}</h3>
-                <p className="text-slate-400 mt-0.5">{act.desc}</p>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">{act.title}</h3>
+                <p className="text-slate-600 dark:text-slate-400 mt-0.5">{act.desc}</p>
               </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 divide-y divide-slate-800/70">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 divide-y divide-slate-200 dark:divide-slate-800/70">
                 {act.params.map((p) => (
                   <div key={p.k} className="px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-4">
-                    <code className="font-mono text-cyan-300 sm:w-44 shrink-0">{p.k}</code>
-                    <span className="text-slate-300">{p.v}</span>
+                    <code className="font-mono text-cyan-700 dark:text-cyan-300 sm:w-44 shrink-0">{p.k}</code>
+                    <span className="text-slate-700 dark:text-slate-300">{p.v}</span>
                   </div>
                 ))}
               </div>
               <div className="grid md:grid-cols-2 gap-3">
                 <div>
-                  <div className="text-[11px] text-slate-400 mb-1">Request Payload</div>
-                  <pre className="rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-cyan-300 overflow-x-auto">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 mb-1">Request Payload</div>
+                  <pre className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-900 dark:bg-slate-950 p-3 font-mono text-cyan-300 overflow-x-auto">
                     {act.req}
                   </pre>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400 mb-1">Example JSON Response</div>
-                  <pre className="rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-emerald-300 overflow-x-auto">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 mb-1">Example JSON Response</div>
+                  <pre className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-900 dark:bg-slate-950 p-3 font-mono text-emerald-300 overflow-x-auto">
                     {act.res}
                   </pre>
                 </div>
@@ -569,26 +569,26 @@ export function ApiDocsPage() {
         </div>
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2 text-xs">
-        <h2 className="font-bold text-sm">HTTP Status &amp; Error Responses</h2>
-        <div className="grid sm:grid-cols-2 gap-2 pt-1 font-mono">
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-amber-300">400</span> — Invalid parameters, quantity limits, or ineligible refill/cancel
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-2 text-xs shadow-sm dark:shadow-none">
+        <h2 className="font-bold text-sm text-slate-900 dark:text-white">HTTP Status &amp; Error Responses</h2>
+        <div className="grid sm:grid-cols-2 gap-2 pt-1 font-mono text-slate-700 dark:text-slate-300">
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-amber-600 dark:text-amber-300">400</span> — Invalid parameters, quantity limits, or ineligible refill/cancel
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-rose-300">401</span> — Invalid or revoked API key
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-rose-600 dark:text-rose-300">401</span> — Invalid or revoked API key
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-rose-300">402</span> — Insufficient wallet balance
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-rose-600 dark:text-rose-300">402</span> — Insufficient wallet balance
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-rose-300">403</span> — Account suspended or API v2 module disabled
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-rose-600 dark:text-rose-300">403</span> — Account suspended or API v2 module disabled
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-rose-300">404</span> — Order or refill ID not found on your account
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-rose-600 dark:text-rose-300">404</span> — Order or refill ID not found on your account
           </div>
-          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-            <span className="text-amber-300">409 / 429</span> — Idempotency conflict or rate limit exceeded (120/min)
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-2.5">
+            <span className="text-amber-600 dark:text-amber-300">409 / 429</span> — Idempotency conflict or rate limit exceeded (120/min)
           </div>
         </div>
       </div>

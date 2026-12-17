@@ -39,6 +39,19 @@ export async function isInitialSetupPermanentlyLocked(db: DbClient): Promise<boo
   return Number(adminRow?.c || 0) > 0;
 }
 
+export async function getAdminInstallStatus(db: DbClient): Promise<{
+  locked: boolean;
+  single_slot_remaining: 0 | 1;
+  requires_token: boolean;
+}> {
+  const locked = await isInitialSetupPermanentlyLocked(db);
+  return {
+    locked,
+    single_slot_remaining: locked ? 0 : 1,
+    requires_token: Boolean(getConfiguredInstallToken()),
+  };
+}
+
 export async function markInitialSetupLocked(db: DbClient): Promise<void> {
   const now = nowSqlStr();
   await db.execute(

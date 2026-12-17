@@ -1,21 +1,25 @@
 import { Router } from 'express';
 import { getPublicSiteConfig } from '../services/settings.js';
+import { getAdminInstallStatus } from '../services/adminInstall.js';
 import { sha256 } from '../utils/crypto.js';
 import { getClientIp } from '../middleware/auth.js';
 
 export const publicRouter = Router();
 
 publicRouter.get('/bootstrap', async (req, res) => {
-  const site = await getPublicSiteConfig(req.db);
-  const currencies = await req.db.query(
-    'SELECT id, code, symbol, rate_to_usd, is_default, is_active FROM currencies WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
-  );
-  const modules = await req.db.query('SELECT key, name, description, enabled FROM modules');
-  const news = await req.db.query(
-    'SELECT id, badge, title, content, created_at FROM news_updates ORDER BY id DESC LIMIT 10'
-  );
+  const [site, currencies, modules, news, adminInstall] = await Promise.all([
+    getPublicSiteConfig(req.db),
+    req.db.query(
+      'SELECT id, code, symbol, rate_to_usd, is_default, is_active FROM currencies WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
+    ),
+    req.db.query('SELECT key, name, description, enabled FROM modules'),
+    req.db.query(
+      'SELECT id, badge, title, content, created_at FROM news_updates ORDER BY id DESC LIMIT 10'
+    ),
+    getAdminInstallStatus(req.db),
+  ]);
 
-  res.json({ site, currencies, modules, news });
+  res.json({ site, currencies, modules, news, admin_install: adminInstall });
 });
 
 publicRouter.get('/services', async (req, res) => {

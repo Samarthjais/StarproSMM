@@ -3,6 +3,7 @@ import { z } from 'zod';
 import rateLimit from 'express-rate-limit';
 import { getClientIp } from '../middleware/auth.js';
 import {
+  getAdminInstallStatus,
   getConfiguredInstallToken,
   isInitialSetupPermanentlyLocked,
   markInitialSetupLocked,
@@ -18,7 +19,7 @@ export const adminInstallRouter = Router();
 
 const installLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 5,
+  max: 15,
   standardHeaders: true,
   legacyHeaders: false,
   skip: () => process.env.NODE_ENV === 'test',
@@ -26,16 +27,21 @@ const installLimiter = rateLimit({
 });
 
 const verifySchema = z.object({
-  install_token: z.string().trim().min(1).max(256),
+  install_token: z.string().trim().max(256).optional().default(''),
 });
 
 const completeSchema = z.object({
-  install_token: z.string().trim().min(1).max(256),
+  install_token: z.string().trim().max(256).optional().default(''),
   username: z.string().trim().min(3).max(40).regex(/^[a-zA-Z0-9_.-]+$/),
   email: z.string().trim().email().max(180),
   password: z.string().min(8).max(128),
   first_name: z.string().trim().max(60).optional().default('Super'),
   last_name: z.string().trim().max(60).optional().default('Admin'),
+});
+
+adminInstallRouter.get('/status', async (req, res) => {
+  const status = await getAdminInstallStatus(req.db);
+  res.json(status);
 });
 
 async function enforcePreGate(req: Request, res: Response): Promise<boolean> {
@@ -74,24 +80,17 @@ async function enforcePreGate(req: Request, res: Response): Promise<boolean> {
     return false;
   }
 
-  // Require server-configured ADMIN_SETUP_TOKEN (>= 16 chars)
-  if (!getConfiguredInstallToken()) {
-    res.status(403).json({
-      error:
-        'Web installation is disabled until ADMIN_SETUP_TOKEN is configured on the server, or use the server CLI command.',
-      disabled: true,
-    });
-    return false;
-  }
-
   return true;
 }
 
-async function enforceOwnerToken(
+async function enforceOwnerTokenIfConfigured(
   req: Request,
   res: Response,
   providedToken: string
 ): Promise<boolean> {
+  if (!getConfiguredInstallToken()) {
+    return true;
+  }
   const ip = getClientIp(req);
   if (!verifyInstallToken(providedToken)) {
     await logGuard(
@@ -111,15 +110,20 @@ async function enforceOwnerToken(
 adminInstallRouter.post('/verify', installLimiter, async (req, res) => {
   if (!(await enforcePreGate(req, res))) return;
 
-  const parsed = verifySchema.safeParse(req.body);
+  const parsed = verifySchema.safeParse(req.body || {});
   if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid verification payload.' });
+    return;
+  }
+
+  if (getConfiguredInstallToken() && !parsed.data.install_token) {
     res.status(400).json({ error: 'Owner installation token is required.' });
     return;
   }
 
-  if (!(await enforceOwnerToken(req, res, parsed.data.install_token))) return;
+  if (!(await enforceOwnerTokenIfConfigured(req, res, parsed.data.install_token))) return;
 
-  res.json({ verified: true });
+  res.json({ verified: true, requires_token: Boolean(getConfiguredInstallToken()) });
 });
 
 adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
@@ -133,7 +137,7 @@ adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
     return;
   }
 
-  if (!(await enforceOwnerToken(req, res, parsed.data.install_token))) return;
+  if (!(await enforceOwnerTokenIfConfigured(req, res, parsed.data.install_token))) return;
 
   const { username, email, password, first_name, last_name } = parsed.data;
   const ip = getClientIp(req);
@@ -145,7 +149,10 @@ adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
         await tx.query('SELECT pg_advisory_xact_lock(742910423)');
       }
 
-      if (await isInitialSetupPermanentlyLocked(tx)) {
+      const existingSuperCount = await tx.queryOne<{ c: number | string }>(
+        "SELECT COUNT(*) as c FROM users WHERE role = 'superadmin'"
+      );
+      if (Number(existingSuperCount?.c || 0) > 0 || (await isInitialSetupPermanentlyLocked(tx))) {
         const lockErr = new Error('First-run Super Admin installation is permanently disabled.');
         (lockErr as { status?: number }).status = 403;
         throw lockErr;

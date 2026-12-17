@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
-import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch, setCsrfToken } from '@/lib/api';
 import { SupabaseAuthCardSection } from '@/components/SupabaseAuthCardSection';
-import type { SafeUser } from '@shared/types';
+import type { AdminInstallStatus, SafeUser } from '@shared/types';
 
 export function SignupPage() {
   const { site, user, refreshAll } = useApp();
@@ -74,16 +74,18 @@ export function SignupPage() {
 
   return (
     <div className="max-w-md mx-auto py-8">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 sm:p-8 space-y-5">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 sm:p-8 space-y-5 shadow-sm dark:shadow-none">
         <div>
-          <h1 className="text-2xl font-bold">Create {site?.site_name || 'StarproSMM'} Account</h1>
-          <p className="text-xs text-slate-400 mt-1">
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">
+            Create {site?.site_name || 'StarproSMM'} Account
+          </h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
             Launch campaigns and access reseller pricing in seconds.
           </p>
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
             {error}
           </div>
         )}
@@ -91,88 +93,88 @@ export function SignupPage() {
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">First Name</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">First Name</label>
               <input
                 type="text"
                 value={form.first_name}
                 onChange={(e) => setForm({ ...form, first_name: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Last Name</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Last Name</label>
               <input
                 type="text"
                 value={form.last_name}
                 onChange={(e) => setForm({ ...form, last_name: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
               />
             </div>
           </div>
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Username *</label>
+            <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Username *</label>
             <input
               type="text"
               required
               value={form.username}
               onChange={(e) => setForm({ ...form, username: e.target.value })}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
             />
           </div>
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Email *</label>
+            <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Email *</label>
             <input
               type="email"
               required
               value={form.email}
               onChange={(e) => setForm({ ...form, email: e.target.value })}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
             />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Phone / WhatsApp</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Phone / WhatsApp</label>
               <input
                 type="tel"
                 placeholder="+1 555 000 0000"
                 value={form.phone}
                 onChange={(e) => setForm({ ...form, phone: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Referral Code (Optional)</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Referral Code (Optional)</label>
               <input
                 type="text"
                 placeholder="Optional code"
                 value={form.referral_code}
                 onChange={(e) => setForm({ ...form, referral_code: e.target.value })}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
               />
             </div>
           </div>
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Password (min 8 chars) *</label>
+            <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Password (min 8 chars) *</label>
             <input
               type="password"
               required
               minLength={8}
               value={form.password}
               onChange={(e) => setForm({ ...form, password: e.target.value })}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
             />
           </div>
           <div>
-            <label className="block text-xs text-slate-300 mb-1">Confirm Password *</label>
+            <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Confirm Password *</label>
             <input
               type="password"
               required
               value={form.confirm_password}
               onChange={(e) => setForm({ ...form, confirm_password: e.target.value })}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm focus:border-cyan-400 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-cyan-500 focus:outline-none"
             />
           </div>
-          <label className="flex items-center gap-2 text-xs text-slate-400">
+          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
             <input
               type="checkbox"
               checked={form.agree}
@@ -180,7 +182,7 @@ export function SignupPage() {
             />
             <span>
               I agree to the{' '}
-              <Link to="/terms" className="text-cyan-400 hover:underline">
+              <Link to="/terms" className="text-indigo-600 dark:text-cyan-400 hover:underline">
                 Terms of Service
               </Link>
             </span>
@@ -196,16 +198,16 @@ export function SignupPage() {
 
         <SupabaseAuthCardSection mode="signup" initialEmail={form.email} />
 
-        <p className="text-center text-xs text-slate-400">
+        <p className="text-center text-xs text-slate-600 dark:text-slate-400">
           Already have an account?{' '}
-          <Link to="/login" className="text-cyan-400 font-semibold hover:underline">
+          <Link to="/login" className="text-indigo-600 dark:text-cyan-400 font-semibold hover:underline">
             Sign In
           </Link>
         </p>
         {site?.neon_auth_url && (
-          <p className="text-center text-xs text-slate-400">
+          <p className="text-center text-xs text-slate-600 dark:text-slate-400">
             Or{' '}
-            <Link to="/neon-auth" className="text-indigo-400 font-semibold hover:underline">
+            <Link to="/neon-auth" className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline">
               Sign up with Neon Managed Better Auth &rarr;
             </Link>
           </p>
@@ -256,15 +258,15 @@ export function ResetPasswordPage() {
 
   return (
     <div className="max-w-md mx-auto py-8">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 sm:p-8 space-y-5">
-        <h1 className="text-xl font-bold">Reset Password</h1>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 sm:p-8 space-y-5 shadow-sm dark:shadow-none">
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white">Reset Password</h1>
         {message && (
-          <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
             {message}
           </div>
         )}
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
             {error}
           </div>
         )}
@@ -272,24 +274,24 @@ export function ResetPasswordPage() {
         {tokenFromUrl ? (
           <form onSubmit={confirmReset} className="space-y-4">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Reset Token</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Reset Token</label>
               <input
                 type="text"
                 required
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">New Password</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">New Password</label>
               <input
                 type="password"
                 required
                 minLength={8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
               />
             </div>
             <button
@@ -302,14 +304,14 @@ export function ResetPasswordPage() {
         ) : (
           <form onSubmit={requestReset} className="space-y-4">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Account Email</label>
+              <label className="block text-xs text-slate-700 dark:text-slate-300 mb-1">Account Email</label>
               <input
                 type="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white"
               />
             </div>
             <button
@@ -326,20 +328,45 @@ export function ResetPasswordPage() {
 }
 
 export function OwnerInstallPage() {
-  const { site, user, loading, refreshAll } = useApp();
+  const { site, user, loading, themeMode, toggleThemeMode, refreshAll } = useApp();
   const navigate = useNavigate();
-  const [step, setStep] = useState<'verify' | 'create' | 'locked'>('verify');
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [step, setStep] = useState<'verify' | 'create' | 'locked'>('create');
+  const [requiresToken, setRequiresToken] = useState(false);
   const [installToken, setInstallToken] = useState('');
   const [showToken, setShowToken] = useState(false);
-  const [form, setForm] = useState({ username: '', email: '', password: '' });
+  const [form, setForm] = useState({ username: '', email: '', password: '', confirm_password: '' });
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  if (loading) {
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<AdminInstallStatus>('/api/admin-install/status')
+      .then((res) => {
+        if (cancelled) return;
+        setRequiresToken(Boolean(res.requires_token));
+        if (res.locked || res.single_slot_remaining === 0) {
+          setStep('locked');
+        } else {
+          setStep(res.requires_token ? 'verify' : 'create');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStep('create');
+      })
+      .finally(() => {
+        if (!cancelled) setStatusLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (loading || statusLoading) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
-        Loading...
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 flex items-center justify-center text-sm">
+        Checking Admin Slot Status...
       </div>
     );
   }
@@ -374,12 +401,16 @@ export function OwnerInstallPage() {
   async function handleCompleteInstall(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    if (form.password !== form.confirm_password) {
+      setError('Passwords do not match.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiFetch<{ csrfToken: string }>('/api/admin-install/complete', {
         method: 'POST',
         body: JSON.stringify({
-          install_token: installToken.trim(),
+          install_token: requiresToken ? installToken.trim() : '',
           username: form.username.trim(),
           email: form.email.trim(),
           password: form.password,
@@ -387,7 +418,7 @@ export function OwnerInstallPage() {
       });
       if (res.csrfToken) setCsrfToken(res.csrfToken);
       setInstallToken('');
-      setForm({ username: '', email: '', password: '' });
+      setForm({ username: '', email: '', password: '', confirm_password: '' });
       await refreshAll();
       navigate('/admin', { replace: true });
     } catch (err) {
@@ -401,22 +432,34 @@ export function OwnerInstallPage() {
     }
   }
 
+  const themeToggleBtn = (
+    <button
+      type="button"
+      onClick={toggleThemeMode}
+      title={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+      className="fixed top-4 right-4 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shadow-sm transition"
+    >
+      {themeMode === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-indigo-600" />}
+    </button>
+  );
+
   if (step === 'locked') {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-7 sm:p-8 space-y-5 text-center">
-          <div className="mx-auto h-11 w-11 rounded-xl border border-slate-700 bg-slate-950 flex items-center justify-center text-slate-300">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+        {themeToggleBtn}
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-7 sm:p-8 space-y-5 text-center shadow-sm dark:shadow-none">
+          <div className="mx-auto h-11 w-11 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-slate-600 dark:text-slate-300">
             <Lock className="h-5 w-5" />
           </div>
           <div className="space-y-1.5">
-            <h1 className="text-xl font-bold tracking-tight">Installation Locked</h1>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              First-run Super Admin installation is permanently disabled for this deployment.
+            <h1 className="text-xl font-bold tracking-tight">Admin Sign Up Permanently Locked</h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              The single Administrator slot has already been claimed. Nobody else can register an admin account on this deployment.
             </p>
           </div>
           <Link
             to="/admin"
-            className="inline-flex items-center justify-center w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 transition"
+            className="inline-flex items-center justify-center w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 transition whitespace-nowrap"
           >
             Go to Admin Sign In
           </Link>
@@ -426,24 +469,31 @@ export function OwnerInstallPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-7 sm:p-8 space-y-6">
-        <div className="flex items-center gap-3.5">
-          <div className="h-11 w-11 rounded-xl brand-btn flex items-center justify-center shrink-0">
-            <ShieldCheck className="h-5 w-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold tracking-tight">
-              {step === 'verify' ? 'Owner Verification' : 'Initialize Super Admin'}
-            </h1>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {site?.site_name || 'StarproSMM'} · Restricted Owner Installation
-            </p>
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+      {themeToggleBtn}
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-7 sm:p-8 space-y-6 shadow-sm dark:shadow-none">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5">
+            <div className="h-11 w-11 rounded-xl brand-btn flex items-center justify-center shrink-0">
+              <ShieldCheck className="h-5 w-5 text-white" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold tracking-tight">
+                {step === 'verify' ? 'Owner Verification' : 'Create Single Admin Account'}
+              </h1>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                {site?.site_name || 'StarproSMM'} · 1 Admin Slot Available
+              </p>
+            </div>
           </div>
         </div>
 
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          This deployment permits <strong>1 Super Admin slot</strong>. Once you create your account, admin registration is permanently locked forever.
+        </div>
+
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
             {error}
           </div>
         )}
@@ -451,7 +501,7 @@ export function OwnerInstallPage() {
         {step === 'verify' ? (
           <form onSubmit={handleVerifyToken} autoComplete="off" className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Server Installation Token
               </label>
               <div className="relative">
@@ -462,13 +512,13 @@ export function OwnerInstallPage() {
                   value={installToken}
                   onChange={(e) => setInstallToken(e.target.value)}
                   placeholder="Enter server ADMIN_SETUP_TOKEN"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowToken((v) => !v)}
                   aria-label={showToken ? 'Hide token' : 'Show token'}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 >
                   {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
@@ -488,8 +538,8 @@ export function OwnerInstallPage() {
         ) : (
           <form onSubmit={handleCompleteInstall} autoComplete="off" className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Super Admin User ID
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Admin Username
               </label>
               <input
                 type="text"
@@ -497,13 +547,13 @@ export function OwnerInstallPage() {
                 autoComplete="off"
                 value={form.username}
                 onChange={(e) => setForm({ ...form, username: e.target.value })}
-                placeholder="Enter admin ID"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                placeholder="Enter admin username"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Super Admin Email
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Admin Email
               </label>
               <input
                 type="email"
@@ -511,12 +561,12 @@ export function OwnerInstallPage() {
                 autoComplete="off"
                 value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="Enter admin email"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                placeholder="admin@yourdomain.com"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Password (minimum 8 characters)
               </label>
               <div className="relative">
@@ -528,31 +578,49 @@ export function OwnerInstallPage() {
                   value={form.password}
                   onChange={(e) => setForm({ ...form, password: e.target.value })}
                   placeholder="Enter strong password"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Confirm Password
+              </label>
+              <input
+                type={showPassword ? 'text' : 'password'}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                value={form.confirm_password}
+                onChange={(e) => setForm({ ...form, confirm_password: e.target.value })}
+                placeholder="Re-enter password"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              />
             </div>
             <button
               type="submit"
               disabled={submitting}
               className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 transition"
             >
-              {submitting ? 'Completing Installation...' : 'Create Super Admin & Lock Setup'}
+              {submitting ? 'Claiming Admin Slot...' : 'Create Admin Account & Lock Setup'}
             </button>
           </form>
         )}
 
-        <div className="pt-2 border-t border-slate-800 text-center">
-          <Link to="/admin" className="text-xs text-slate-400 hover:text-cyan-400 transition">
-            Back to Admin Sign In
+        <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+          <Link to="/admin" className="text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-cyan-400 transition">
+            Admin Sign In
+          </Link>
+          <Link to="/" className="text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-cyan-400 transition">
+            Back to Storefront
           </Link>
         </div>
       </div>
@@ -561,7 +629,7 @@ export function OwnerInstallPage() {
 }
 
 export function AdminLoginPage() {
-  const { site, user, refreshAll } = useApp();
+  const { site, user, adminInstall, themeMode, toggleThemeMode, refreshAll } = useApp();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -598,17 +666,29 @@ export function AdminLoginPage() {
     await refreshAll();
   }
 
+  const themeToggleBtn = (
+    <button
+      type="button"
+      onClick={toggleThemeMode}
+      title={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+      className="fixed top-4 right-4 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shadow-sm transition"
+    >
+      {themeMode === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-indigo-600" />}
+    </button>
+  );
+
   if (user && user.role !== 'superadmin' && user.role !== 'staff') {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <div className="w-full max-w-md rounded-2xl border border-amber-500/30 bg-slate-900/90 p-7 space-y-5 text-center">
-          <div className="mx-auto h-11 w-11 rounded-xl border border-amber-500/30 bg-amber-500/10 flex items-center justify-center text-amber-300">
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+        {themeToggleBtn}
+        <div className="w-full max-w-md rounded-2xl border border-amber-500/30 bg-white dark:bg-slate-900/90 p-7 space-y-5 text-center shadow-sm dark:shadow-none">
+          <div className="mx-auto h-11 w-11 rounded-xl border border-amber-500/30 bg-amber-500/10 flex items-center justify-center text-amber-600 dark:text-amber-300">
             <Lock className="h-5 w-5" />
           </div>
           <div className="space-y-1.5">
             <h1 className="text-xl font-bold tracking-tight">Administrator Access Required</h1>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              You are currently signed in as <span className="text-slate-200 font-semibold">{user.username}</span>.
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              You are currently signed in as <span className="text-slate-900 dark:text-slate-200 font-semibold">{user.username}</span>.
               Sign out to authenticate with an administrator account.
             </p>
           </div>
@@ -622,7 +702,7 @@ export function AdminLoginPage() {
             </button>
             <Link
               to="/new-order"
-              className="rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 whitespace-nowrap"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               Return to Storefront
             </Link>
@@ -633,29 +713,30 @@ export function AdminLoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-7 sm:p-8 space-y-6">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+      {themeToggleBtn}
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-7 sm:p-8 space-y-6 shadow-sm dark:shadow-none">
         <div className="flex items-center gap-3.5">
           <div className="h-11 w-11 rounded-xl brand-btn flex items-center justify-center shrink-0">
             <ShieldCheck className="h-5 w-5 text-white" />
           </div>
           <div>
             <h1 className="text-xl font-bold tracking-tight">Admin Console Sign In</h1>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
               {site?.site_name || 'StarproSMM'} · Restricted Management Portal
             </p>
           </div>
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
             {error}
           </div>
         )}
 
         <form onSubmit={handleAdminSignIn} autoComplete="off" className="space-y-4">
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Admin ID or Email
             </label>
             <input
@@ -665,11 +746,11 @@ export function AdminLoginPage() {
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
               placeholder="Enter admin ID or email"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Password
             </label>
             <div className="relative">
@@ -680,13 +761,13 @@ export function AdminLoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter password"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               />
               <button
                 type="button"
                 onClick={() => setShowPassword((v) => !v)}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
@@ -701,8 +782,15 @@ export function AdminLoginPage() {
           </button>
         </form>
 
-        <div className="pt-2 border-t border-slate-800 text-center">
-          <Link to="/" className="text-xs text-slate-400 hover:text-cyan-400 transition">
+        <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+          {adminInstall.single_slot_remaining === 1 ? (
+            <Link to="/admin/install" className="text-indigo-600 dark:text-cyan-400 font-semibold hover:underline transition">
+              Claim Single Admin Slot
+            </Link>
+          ) : (
+            <span className="text-slate-500">Admin setup locked</span>
+          )}
+          <Link to="/" className="text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-cyan-400 transition">
             Back to Storefront
           </Link>
         </div>

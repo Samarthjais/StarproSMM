@@ -65,14 +65,14 @@ export function LandingLoginPage() {
     <div className="space-y-12 py-4">
       <section className="grid lg:grid-cols-12 gap-8 items-center">
         <div className="lg:col-span-7 space-y-6">
-          <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-3.5 py-1 text-xs font-medium text-cyan-300">
+          <div className="inline-flex items-center gap-2 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-3.5 py-1 text-xs font-medium text-cyan-700 dark:text-cyan-300">
             <CheckCircle2 className="h-3.5 w-3.5" />
             <span>Independent SMM Infrastructure • API v2 Ready</span>
           </div>
-          <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight">
+          <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight text-slate-900 dark:text-white">
             Grow Every Channel Faster with <span className="brand-text">{site?.site_name || 'StarproSMM'}</span>
           </h1>
-          <p className="text-slate-400 text-base sm:text-lg max-w-2xl">
+          <p className="text-slate-600 dark:text-slate-400 text-base sm:text-lg max-w-2xl">
             {site?.tagline ||
               'Fast, reliable social growth infrastructure — built for creators, agencies & resellers.'}
           </p>
@@ -85,7 +85,7 @@ export function LandingLoginPage() {
             </Link>
             <Link
               to="/signup"
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-900/60 px-5 py-3 text-sm font-semibold hover:bg-slate-800 transition"
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900/60 px-5 py-3 text-sm font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition shadow-sm dark:shadow-none"
             >
               Create Free Account
             </Link>
@@ -93,23 +93,23 @@ export function LandingLoginPage() {
         </div>
 
         <div className="lg:col-span-5">
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 sm:p-7 shadow-2xl space-y-5">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 p-6 sm:p-7 shadow-xl dark:shadow-2xl space-y-5">
             <div>
-              <h2 className="text-xl font-bold">Sign in to {site?.site_name || 'StarproSMM'}</h2>
-              <p className="text-xs text-slate-400 mt-1">
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white">Sign in to {site?.site_name || 'StarproSMM'}</h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
                 Access your dashboard, orders, wallet, and API keys.
               </p>
             </div>
 
             {error && (
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
                 {error}
               </div>
             )}
 
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Username or Email
                 </label>
                 <input
@@ -118,14 +118,14 @@ export function LandingLoginPage() {
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   placeholder="you@example.com"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-cyan-400 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-cyan-500 dark:focus:border-cyan-400 focus:outline-none"
                 />
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-slate-300">Password</label>
-                  <Link to="/reset-password" className="text-xs text-cyan-400 hover:underline">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Password</label>
+                  <Link to="/reset-password" className="text-xs text-cyan-700 dark:text-cyan-400 hover:underline">
                     Forgot password?
                   </Link>
                 </div>
@@ -135,7 +135,7 @@ export function LandingLoginPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-cyan-400 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-cyan-500 dark:focus:border-cyan-400 focus:outline-none"
                 />
               </div>
 
@@ -151,9 +151,9 @@ export function LandingLoginPage() {
             <SupabaseAuthCardSection mode="login" />
 
             {site?.registration_enabled !== false && (
-              <p className="text-center text-xs text-slate-400">
+              <p className="text-center text-xs text-slate-600 dark:text-slate-400">
                 New to {site?.site_name || 'StarproSMM'}?{' '}
-                <Link to="/signup" className="text-cyan-400 font-semibold hover:underline">
+                <Link to="/signup" className="text-cyan-700 dark:text-cyan-400 font-semibold hover:underline">
                   Register an account
                 </Link>
               </p>
@@ -168,13 +168,13 @@ export function LandingLoginPage() {
           return (
             <div
               key={f.title}
-              className="rounded-2xl border border-slate-800/80 bg-slate-900/50 p-5 space-y-2.5"
+              className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/50 p-5 space-y-2.5 shadow-sm dark:shadow-none"
             >
               <div className="h-10 w-10 rounded-xl brand-btn flex items-center justify-center">
                 <Icon className="h-5 w-5 text-white" />
               </div>
-              <h3 className="font-semibold text-sm">{f.title}</h3>
-              <p className="text-xs text-slate-400 leading-relaxed">{f.desc}</p>
+              <h3 className="font-semibold text-sm text-slate-900 dark:text-white">{f.title}</h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{f.desc}</p>
             </div>
           );
         })}
