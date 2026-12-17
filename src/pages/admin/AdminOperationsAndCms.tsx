@@ -1,21 +1,144 @@
 import React, { useEffect, useState } from 'react';
-import { Check, X, Upload, Download, Database, Trash2 } from 'lucide-react';
+import { Check, X, Upload, Download, Database, Trash2, Settings2, Plus, Copy } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
 import { useApp } from '@/context/AppContext';
 
+interface AdminPaymentMethod {
+  id: number;
+  name: string;
+  slug: string;
+  type: 'manual_bank' | 'stripe' | 'coinbase' | 'paypal' | 'payeer' | 'razorpay' | 'custom';
+  min_amount: number;
+  max_amount: number;
+  fee_pct: number;
+  bonus_pct: number;
+  instructions: string;
+  is_active: boolean;
+  sort_order: number;
+  is_automated: boolean;
+  is_configured: boolean;
+  public_config: {
+    mode?: 'live' | 'sandbox';
+    currency?: 'USD' | 'INR';
+    publishable_key?: string;
+    key_id?: string;
+    client_id?: string;
+    upi_id?: string;
+    upi_name?: string;
+    wallet_address?: string;
+    wallet_network?: string;
+  };
+  secrets_status: {
+    secret_key_set?: boolean;
+    webhook_secret_set?: boolean;
+    key_secret_set?: boolean;
+    client_secret_set?: boolean;
+    api_key_set?: boolean;
+  };
+}
+
+interface MethodEditorState {
+  id: number | null;
+  name: string;
+  type: AdminPaymentMethod['type'];
+  min_amount: string;
+  max_amount: string;
+  fee_pct: string;
+  bonus_pct: string;
+  sort_order: string;
+  is_active: boolean;
+  instructions: string;
+  mode: 'live' | 'sandbox';
+  currency: 'USD' | 'INR';
+  publishable_key: string;
+  secret_key: string;
+  webhook_secret: string;
+  key_id: string;
+  key_secret: string;
+  client_id: string;
+  client_secret: string;
+  api_key: string;
+  upi_id: string;
+  upi_name: string;
+  wallet_address: string;
+  wallet_network: string;
+  secrets_status?: AdminPaymentMethod['secrets_status'];
+}
+
+function emptyEditor(type: AdminPaymentMethod['type'] = 'stripe'): MethodEditorState {
+  const defaults: Record<AdminPaymentMethod['type'], { name: string; instructions: string }> = {
+    stripe: {
+      name: 'Stripe Card / Apple Pay',
+      instructions: 'Pay securely by debit or credit card via Stripe Checkout. Funds are credited automatically.',
+    },
+    razorpay: {
+      name: 'Razorpay (UPI / Cards / NetBanking)',
+      instructions: 'Pay instantly via UPI, Cards, or NetBanking with Razorpay.',
+    },
+    paypal: {
+      name: 'PayPal Checkout',
+      instructions: 'Pay via PayPal balance or linked card. Wallet is credited upon completion.',
+    },
+    coinbase: {
+      name: 'Coinbase Commerce (Crypto)',
+      instructions: 'Pay with BTC, ETH, USDC, or LTC via Coinbase Commerce. Credited after confirmation.',
+    },
+    manual_bank: {
+      name: 'Bank Transfer',
+      instructions: 'Transfer to one of the bank accounts shown and submit your reference ID.',
+    },
+    payeer: {
+      name: 'Payeer Transfer',
+      instructions: 'Send funds to our Payeer account and enter your transaction ID.',
+    },
+    custom: {
+      name: 'UPI / Direct Crypto Wallet',
+      instructions: 'Transfer directly to the listed UPI ID or crypto wallet and submit your transaction reference.',
+    },
+  };
+  return {
+    id: null,
+    name: defaults[type].name,
+    type,
+    min_amount: '5',
+    max_amount: '5000',
+    fee_pct: '0',
+    bonus_pct: '0',
+    sort_order: '10',
+    is_active: true,
+    instructions: defaults[type].instructions,
+    mode: 'live',
+    currency: 'USD',
+    publishable_key: '',
+    secret_key: '',
+    webhook_secret: '',
+    key_id: '',
+    key_secret: '',
+    client_id: '',
+    client_secret: '',
+    api_key: '',
+    upi_id: '',
+    upi_name: '',
+    wallet_address: '',
+    wallet_network: '',
+  };
+}
+
 export function AdminPaymentsTab() {
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
-  const [methods, setMethods] = useState<Array<Record<string, unknown>>>([]);
+  const [methods, setMethods] = useState<AdminPaymentMethod[]>([]);
   const [banks, setBanks] = useState<Array<Record<string, unknown>>>([]);
   const [bankForm, setBankForm] = useState({ bank_name: '', account_holder: '', account_number: '', iban: '' });
+  const [editor, setEditor] = useState<MethodEditorState | null>(null);
+  const [savingMethod, setSavingMethod] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   async function load() {
     try {
       const [p, m, b] = await Promise.all([
         apiFetch<{ payments: typeof payments }>('/api/admin/payments'),
-        apiFetch<{ methods: typeof methods }>('/api/admin/payment-methods'),
+        apiFetch<{ methods: AdminPaymentMethod[] }>('/api/admin/payment-methods'),
         apiFetch<{ banks: typeof banks }>('/api/admin/bank-accounts'),
       ]);
       setPayments(p.payments);
@@ -54,6 +177,105 @@ export function AdminPaymentsTab() {
     }
   }
 
+  function openEditMethod(m: AdminPaymentMethod) {
+    setEditor({
+      id: m.id,
+      name: m.name,
+      type: m.type,
+      min_amount: String(m.min_amount),
+      max_amount: String(m.max_amount),
+      fee_pct: String(m.fee_pct),
+      bonus_pct: String(m.bonus_pct),
+      sort_order: String(m.sort_order),
+      is_active: m.is_active,
+      instructions: m.instructions || '',
+      mode: m.public_config?.mode || 'live',
+      currency: m.public_config?.currency || 'USD',
+      publishable_key: m.public_config?.publishable_key || '',
+      secret_key: '',
+      webhook_secret: '',
+      key_id: m.public_config?.key_id || '',
+      key_secret: '',
+      client_id: m.public_config?.client_id || '',
+      client_secret: '',
+      api_key: '',
+      upi_id: m.public_config?.upi_id || '',
+      upi_name: m.public_config?.upi_name || '',
+      wallet_address: m.public_config?.wallet_address || '',
+      wallet_network: m.public_config?.wallet_network || '',
+      secrets_status: m.secrets_status,
+    });
+  }
+
+  async function saveMethod(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editor) return;
+    setSavingMethod(true);
+    setMsg(null);
+
+    const payload = {
+      name: editor.name,
+      type: editor.type,
+      min_amount: Number(editor.min_amount),
+      max_amount: Number(editor.max_amount),
+      fee_pct: Number(editor.fee_pct || 0),
+      bonus_pct: Number(editor.bonus_pct || 0),
+      sort_order: Number(editor.sort_order || 10),
+      is_active: editor.is_active,
+      instructions: editor.instructions,
+      config: {
+        mode: editor.mode,
+        currency: editor.currency,
+        publishable_key: editor.publishable_key,
+        secret_key: editor.secret_key || undefined,
+        webhook_secret: editor.webhook_secret || undefined,
+        key_id: editor.key_id,
+        key_secret: editor.key_secret || undefined,
+        client_id: editor.client_id,
+        client_secret: editor.client_secret || undefined,
+        api_key: editor.api_key || undefined,
+        upi_id: editor.upi_id,
+        upi_name: editor.upi_name,
+        wallet_address: editor.wallet_address,
+        wallet_network: editor.wallet_network,
+      },
+    };
+
+    try {
+      if (editor.id) {
+        await apiFetch(`/api/admin/payment-methods/${editor.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setMsg({ ok: true, text: `Gateway "${editor.name}" saved.` });
+      } else {
+        await apiFetch('/api/admin/payment-methods', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setMsg({ ok: true, text: `Gateway "${editor.name}" created.` });
+      }
+      setEditor(null);
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to save payment gateway.' });
+    } finally {
+      setSavingMethod(false);
+    }
+  }
+
+  async function deleteMethod(id: number, name: string) {
+    setMsg(null);
+    try {
+      await apiFetch(`/api/admin/payment-methods/${id}`, { method: 'DELETE' });
+      if (editor?.id === id) setEditor(null);
+      setMsg({ ok: true, text: `Payment method "${name}" deleted.` });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to delete payment method.' });
+    }
+  }
+
   async function addBank(e: React.FormEvent) {
     e.preventDefault();
     setMsg(null);
@@ -77,6 +299,8 @@ export function AdminPaymentsTab() {
     }
   }
 
+  const webhookBase = typeof window !== 'undefined' ? window.location.origin : '';
+
   return (
     <div className="space-y-6">
       {msg && (
@@ -90,67 +314,516 @@ export function AdminPaymentsTab() {
           {msg.text}
         </div>
       )}
+
+      {/* Payment Gateways Configuration Panel */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-semibold text-sm">Payment Gateways & Methods</h2>
+            <p className="text-slate-400 text-[11px]">
+              Configure Stripe, Razorpay, PayPal, Coinbase Commerce, UPI, Crypto Wallets, or Bank Transfer.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(['stripe', 'razorpay', 'paypal', 'coinbase', 'custom'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setEditor(emptyEditor(t))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 hover:border-cyan-500/50 text-slate-200 whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-3 w-3 text-cyan-400" /> Add {t === 'custom' ? 'UPI / Crypto' : t.charAt(0).toUpperCase() + t.slice(1)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th className="p-3">Gateway</th>
+                <th className="p-3">Type</th>
+                <th className="p-3 text-right">Limits (USD)</th>
+                <th className="p-3 text-right">Fee / Bonus</th>
+                <th className="p-3">Credentials</th>
+                <th className="p-3">Status</th>
+                <th className="p-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {methods.map((m) => (
+                <tr key={m.id} className="hover:bg-slate-900/60">
+                  <td className="p-3 font-semibold text-slate-100">{m.name}</td>
+                  <td className="p-3 font-mono text-slate-300">{m.type}</td>
+                  <td className="p-3 text-right font-mono tabular-nums text-slate-300">
+                    ${m.min_amount.toFixed(0)} – ${m.max_amount.toFixed(0)}
+                  </td>
+                  <td className="p-3 text-right font-mono tabular-nums">
+                    <span className="text-slate-400">{m.fee_pct}% fee</span> /{' '}
+                    <span className="text-emerald-300">+{m.bonus_pct}%</span>
+                  </td>
+                  <td className="p-3">
+                    {m.is_automated ? (
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          m.is_configured
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-300'
+                        }`}
+                      >
+                        {m.is_configured ? 'Keys Configured' : 'Needs API Keys'}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">Manual Review</span>
+                    )}
+                  </td>
+                  <td className="p-3">
+                    <button
+                      type="button"
+                      onClick={() => void toggleMethod(m.id, m.is_active)}
+                      className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                        m.is_active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {m.is_active ? 'Enabled' : 'Disabled'}
+                    </button>
+                  </td>
+                  <td className="p-3 text-right">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openEditMethod(m)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 hover:bg-slate-800 whitespace-nowrap shrink-0"
+                      >
+                        <Settings2 className="h-3 w-3 text-cyan-400" /> Configure
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteMethod(m.id, m.name)}
+                        className="rounded-lg border border-rose-500/30 p-1 text-rose-400 hover:bg-rose-500/10"
+                        title="Delete Gateway"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {editor && (
+          <form onSubmit={saveMethod} className="rounded-xl border border-indigo-500/40 bg-slate-950 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="font-semibold text-sm text-cyan-300">
+                {editor.id ? `Configure Gateway #${editor.id} (${editor.type})` : `New ${editor.type} Gateway`}
+              </div>
+              <button type="button" onClick={() => setEditor(null)} className="text-slate-400 hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid sm:grid-cols-3 lg:grid-cols-6 gap-2">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] text-slate-400 mb-1">Display Name</label>
+                <input
+                  required
+                  value={editor.name}
+                  onChange={(e) => setEditor({ ...editor, name: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Min (USD)</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  value={editor.min_amount}
+                  onChange={(e) => setEditor({ ...editor, min_amount: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Max (USD)</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  value={editor.max_amount}
+                  onChange={(e) => setEditor({ ...editor, max_amount: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Fee %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  value={editor.fee_pct}
+                  onChange={(e) => setEditor({ ...editor, fee_pct: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Bonus %</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  value={editor.bonus_pct}
+                  onChange={(e) => setEditor({ ...editor, bonus_pct: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 tabular-nums"
+                />
+              </div>
+            </div>
+
+            {editor.type === 'stripe' && (
+              <div className="grid sm:grid-cols-3 gap-2 border-t border-slate-800 pt-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Stripe Publishable Key (optional)</label>
+                  <input
+                    value={editor.publishable_key}
+                    onChange={(e) => setEditor({ ...editor, publishable_key: e.target.value })}
+                    placeholder="pk_live_..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stripe Secret Key {editor.secrets_status?.secret_key_set ? '(Saved)' : '*'}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.secret_key}
+                    onChange={(e) => setEditor({ ...editor, secret_key: e.target.value })}
+                    placeholder={editor.secrets_status?.secret_key_set ? 'Saved — leave blank to keep' : 'sk_live_...'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Webhook Signing Secret {editor.secrets_status?.webhook_secret_set ? '(Saved)' : ''}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.webhook_secret}
+                    onChange={(e) => setEditor({ ...editor, webhook_secret: e.target.value })}
+                    placeholder={editor.secrets_status?.webhook_secret_set ? 'Saved — leave blank to keep' : 'whsec_...'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                {editor.id && (
+                  <div className="sm:col-span-3 flex items-center justify-between rounded-lg bg-slate-900 px-3 py-2 text-[11px] text-slate-400">
+                    <span className="font-mono truncate">
+                      Webhook URL: {webhookBase}/api/webhooks/stripe/{editor.id}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(`${webhookBase}/api/webhooks/stripe/${editor.id}`)}
+                      className="inline-flex items-center gap-1 text-cyan-300 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <Copy className="h-3 w-3" /> Copy
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {editor.type === 'razorpay' && (
+              <div className="grid sm:grid-cols-4 gap-2 border-t border-slate-800 pt-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Razorpay Key ID *</label>
+                  <input
+                    value={editor.key_id}
+                    onChange={(e) => setEditor({ ...editor, key_id: e.target.value })}
+                    placeholder="rzp_live_..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Razorpay Key Secret {editor.secrets_status?.key_secret_set ? '(Saved)' : '*'}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.key_secret}
+                    onChange={(e) => setEditor({ ...editor, key_secret: e.target.value })}
+                    placeholder={editor.secrets_status?.key_secret_set ? 'Saved — leave blank to keep' : 'Key Secret'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Webhook Secret {editor.secrets_status?.webhook_secret_set ? '(Saved)' : ''}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.webhook_secret}
+                    onChange={(e) => setEditor({ ...editor, webhook_secret: e.target.value })}
+                    placeholder={editor.secrets_status?.webhook_secret_set ? 'Saved — leave blank to keep' : 'Optional webhook secret'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Checkout Currency</label>
+                  <select
+                    value={editor.currency}
+                    onChange={(e) => setEditor({ ...editor, currency: e.target.value as 'USD' | 'INR' })}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+                  >
+                    <option value="USD">USD</option>
+                    <option value="INR">INR (auto-converted)</option>
+                  </select>
+                </div>
+                {editor.id && (
+                  <div className="sm:col-span-4 flex items-center justify-between rounded-lg bg-slate-900 px-3 py-2 text-[11px] text-slate-400">
+                    <span className="font-mono truncate">
+                      Webhook URL: {webhookBase}/api/webhooks/razorpay/{editor.id}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(`${webhookBase}/api/webhooks/razorpay/${editor.id}`)}
+                      className="inline-flex items-center gap-1 text-cyan-300 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <Copy className="h-3 w-3" /> Copy
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {editor.type === 'paypal' && (
+              <div className="grid sm:grid-cols-3 gap-2 border-t border-slate-800 pt-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Environment</label>
+                  <select
+                    value={editor.mode}
+                    onChange={(e) => setEditor({ ...editor, mode: e.target.value as 'live' | 'sandbox' })}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+                  >
+                    <option value="live">Live Production</option>
+                    <option value="sandbox">Sandbox Testing</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">PayPal Client ID *</label>
+                  <input
+                    value={editor.client_id}
+                    onChange={(e) => setEditor({ ...editor, client_id: e.target.value })}
+                    placeholder="PayPal Client ID"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    PayPal Client Secret {editor.secrets_status?.client_secret_set ? '(Saved)' : '*'}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.client_secret}
+                    onChange={(e) => setEditor({ ...editor, client_secret: e.target.value })}
+                    placeholder={editor.secrets_status?.client_secret_set ? 'Saved — leave blank to keep' : 'PayPal Secret'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+              </div>
+            )}
+
+            {editor.type === 'coinbase' && (
+              <div className="grid sm:grid-cols-2 gap-2 border-t border-slate-800 pt-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Coinbase Commerce API Key {editor.secrets_status?.api_key_set ? '(Saved)' : '*'}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.api_key}
+                    onChange={(e) => setEditor({ ...editor, api_key: e.target.value })}
+                    placeholder={editor.secrets_status?.api_key_set ? 'Saved — leave blank to keep' : 'Coinbase API Key'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Webhook Shared Secret {editor.secrets_status?.webhook_secret_set ? '(Saved)' : ''}
+                  </label>
+                  <input
+                    type="password"
+                    value={editor.webhook_secret}
+                    onChange={(e) => setEditor({ ...editor, webhook_secret: e.target.value })}
+                    placeholder={editor.secrets_status?.webhook_secret_set ? 'Saved — leave blank to keep' : 'Webhook Shared Secret'}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                {editor.id && (
+                  <div className="sm:col-span-2 flex items-center justify-between rounded-lg bg-slate-900 px-3 py-2 text-[11px] text-slate-400">
+                    <span className="font-mono truncate">
+                      Webhook URL: {webhookBase}/api/webhooks/coinbase/{editor.id}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(`${webhookBase}/api/webhooks/coinbase/${editor.id}`)}
+                      className="inline-flex items-center gap-1 text-cyan-300 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <Copy className="h-3 w-3" /> Copy
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(editor.type === 'custom' || editor.type === 'manual_bank' || editor.type === 'payeer') && (
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2 border-t border-slate-800 pt-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">UPI ID (optional)</label>
+                  <input
+                    value={editor.upi_id}
+                    onChange={(e) => setEditor({ ...editor, upi_id: e.target.value })}
+                    placeholder="merchant@upi"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">UPI Payee Name</label>
+                  <input
+                    value={editor.upi_name}
+                    onChange={(e) => setEditor({ ...editor, upi_name: e.target.value })}
+                    placeholder="StarproSMM"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Crypto Wallet Address</label>
+                  <input
+                    value={editor.wallet_address}
+                    onChange={(e) => setEditor({ ...editor, wallet_address: e.target.value })}
+                    placeholder="T... / 0x..."
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Crypto Network</label>
+                  <input
+                    value={editor.wallet_network}
+                    onChange={(e) => setEditor({ ...editor, wallet_network: e.target.value })}
+                    placeholder="USDT (TRC20)"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Customer Instructions</label>
+              <textarea
+                rows={2}
+                value={editor.instructions}
+                onChange={(e) => setEditor({ ...editor, instructions: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <label className="inline-flex items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={editor.is_active}
+                  onChange={(e) => setEditor({ ...editor, is_active: e.target.checked })}
+                />
+                Show on customer Add Funds page
+              </label>
+              <button
+                type="submit"
+                disabled={savingMethod}
+                className="rounded-xl brand-btn px-4 py-2 font-semibold text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {savingMethod ? 'Saving...' : 'Save Gateway Configuration'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* Deposit History & Approvals */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-800 text-slate-400">
-            <tr><th className="p-3">ID</th><th className="p-3">User</th><th className="p-3">Method</th><th className="p-3">Amount</th><th className="p-3">Credited</th><th className="p-3">Ref</th><th className="p-3">Status</th><th className="p-3">Action</th></tr>
+            <tr>
+              <th className="p-3">ID</th>
+              <th className="p-3">User</th>
+              <th className="p-3">Method</th>
+              <th className="p-3 text-right">Amount</th>
+              <th className="p-3 text-right">Credited</th>
+              <th className="p-3">Ref</th>
+              <th className="p-3">Status</th>
+              <th className="p-3">Action</th>
+            </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/70">
             {payments.map((p) => (
-              <tr key={String(p.id)}>
-                <td className="p-3 font-mono">#{String(p.id)}</td>
+              <tr key={String(p.id)} className="hover:bg-slate-800/30">
+                <td className="p-3 font-mono tabular-nums">#{String(p.id)}</td>
                 <td className="p-3">{String(p.username)}</td>
                 <td className="p-3">{String(p.method_name)}</td>
-                <td className="p-3 tabular-nums">${Number(p.amount).toFixed(2)}</td>
-                <td className="p-3 text-emerald-300 font-semibold tabular-nums">${Number(p.total_credited).toFixed(2)}</td>
-                <td className="p-3 font-mono">{String(p.transaction_ref)}</td>
+                <td className="p-3 text-right font-mono tabular-nums">${Number(p.amount).toFixed(2)}</td>
+                <td className="p-3 text-right font-mono tabular-nums text-emerald-300 font-semibold">
+                  ${Number(p.total_credited).toFixed(2)}
+                </td>
+                <td className="p-3 font-mono max-w-[180px] truncate">{String(p.transaction_ref)}</td>
                 <td className="p-3"><StatusBadge status={String(p.status)} /></td>
                 <td className="p-3">
                   {p.status === 'pending' && (
                     <div className="flex gap-1.5">
-                      <button type="button" onClick={() => void actPayment(Number(p.id), 'approve')} className="rounded-lg bg-emerald-500/20 text-emerald-300 px-2 py-1 inline-flex items-center gap-1"><Check className="h-3 w-3" /> Approve</button>
-                      <button type="button" onClick={() => void actPayment(Number(p.id), 'reject')} className="rounded-lg bg-rose-500/20 text-rose-300 px-2 py-1 inline-flex items-center gap-1"><X className="h-3 w-3" /> Reject</button>
+                      <button
+                        type="button"
+                        onClick={() => void actPayment(Number(p.id), 'approve')}
+                        className="rounded-lg bg-emerald-500/20 text-emerald-300 px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <Check className="h-3 w-3" /> Approve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void actPayment(Number(p.id), 'reject')}
+                        className="rounded-lg bg-rose-500/20 text-rose-300 px-2 py-1 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-3 w-3" /> Reject
+                      </button>
                     </div>
                   )}
                 </td>
               </tr>
             ))}
+            {payments.length === 0 && (
+              <tr>
+                <td colSpan={8} className="p-6 text-center text-slate-400">
+                  No deposits recorded yet.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
 
-      <div className="grid lg:grid-cols-2 gap-4">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-2 text-xs">
-          <div className="font-semibold text-sm">Payment Gateways</div>
-          {methods.map((m) => (
-            <div key={String(m.id)} className="flex items-center justify-between border-t border-slate-800 pt-2">
-              <div>
-                <div className="font-semibold">{String(m.name)}</div>
-                <div className="text-slate-400">Bonus: {String(m.bonus_pct)}% • Fee: {String(m.fee_pct)}%</div>
-              </div>
-              <button type="button" onClick={() => void toggleMethod(Number(m.id), Boolean(m.is_active))} className={`rounded-full px-3 py-1 ${m.is_active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-700 text-slate-300'}`}>
-                {m.is_active ? 'Enabled' : 'Disabled'}
-              </button>
-            </div>
-          ))}
-        </div>
-
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
-          <div className="font-semibold text-sm">Bank Accounts</div>
-          <form onSubmit={addBank} className="grid grid-cols-2 gap-2">
-            <input required placeholder="Bank Name" value={bankForm.bank_name} onChange={(e) => setBankForm({ ...bankForm, bank_name: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input required placeholder="Account Holder" value={bankForm.account_holder} onChange={(e) => setBankForm({ ...bankForm, account_holder: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input required placeholder="Account Number" value={bankForm.account_number} onChange={(e) => setBankForm({ ...bankForm, account_number: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <input placeholder="IBAN / Routing" value={bankForm.iban} onChange={(e) => setBankForm({ ...bankForm, iban: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-            <button type="submit" className="col-span-2 rounded-xl brand-btn py-2 font-semibold text-white">Add Bank Account</button>
-          </form>
-          {banks.map((b) => (
-            <div key={String(b.id)} className="flex justify-between items-center border-t border-slate-800 pt-2">
-              <span>{String(b.bank_name)} — {String(b.account_number)}</span>
-              <button type="button" onClick={() => void deleteBank(b.id)} className="text-rose-400"><Trash2 className="h-4 w-4" /></button>
-            </div>
-          ))}
-        </div>
+      {/* Bank Accounts */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
+        <div className="font-semibold text-sm">Bank Accounts (for Manual Bank Transfers)</div>
+        <form onSubmit={addBank} className="grid sm:grid-cols-5 gap-2">
+          <input required placeholder="Bank Name" value={bankForm.bank_name} onChange={(e) => setBankForm({ ...bankForm, bank_name: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+          <input required placeholder="Account Holder" value={bankForm.account_holder} onChange={(e) => setBankForm({ ...bankForm, account_holder: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+          <input required placeholder="Account Number" value={bankForm.account_number} onChange={(e) => setBankForm({ ...bankForm, account_number: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+          <input placeholder="IBAN / Routing" value={bankForm.iban} onChange={(e) => setBankForm({ ...bankForm, iban: e.target.value })} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+          <button type="submit" className="rounded-xl brand-btn py-2 px-4 font-semibold text-white whitespace-nowrap shrink-0">Add Bank Account</button>
+        </form>
+        {banks.map((b) => (
+          <div key={String(b.id)} className="flex justify-between items-center border-t border-slate-800 pt-2">
+            <span>{String(b.bank_name)} — {String(b.account_holder)} — <span className="font-mono">{String(b.account_number)}</span></span>
+            <button type="button" onClick={() => void deleteBank(b.id)} className="text-rose-400"><Trash2 className="h-4 w-4" /></button>
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -571,14 +1244,14 @@ export function AdminSettingsTab() {
     setTestingSmtp(true);
     setMsg(null);
     try {
-      const res = await apiFetch<{ delivered?: boolean; error?: string }>('/api/admin/settings/test-smtp', {
+      const res = await apiFetch<{ sent?: boolean; reason?: string; error?: string }>('/api/admin/settings/test-smtp', {
         method: 'POST',
         body: JSON.stringify({ to: testEmail.trim() }),
       });
-      if (res.delivered) {
+      if (res.sent) {
         setMsg({ ok: true, text: `Test email sent to ${testEmail.trim()}.` });
       } else {
-        setMsg({ ok: false, text: res.error || 'SMTP test did not deliver email.' });
+        setMsg({ ok: false, text: res.reason || res.error || 'SMTP test did not deliver email.' });
       }
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : 'SMTP test failed.' });

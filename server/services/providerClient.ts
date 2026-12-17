@@ -1,3 +1,6 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
+
 /**
  * Clean outbound client for standard SMM Panel API v2 providers.
  */
@@ -40,7 +43,21 @@ export interface ProviderOrderStatusResult {
   error?: string;
 }
 
-function isPrivateOrBlockedHost(hostname: string): boolean {
+function isPrivateOrBlockedIpv4(ip: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+export function isPrivateOrBlockedHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !h ||
@@ -55,24 +72,24 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv4 private / loopback / link-local / metadata ranges
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1]);
-    const b = Number(ipv4Match[2]);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
+  if (isPrivateOrBlockedIpv4(h)) {
+    return true;
   }
 
   // IPv6 loopback / unique local / link-local / IPv4-mapped
+  if (h.startsWith('::ffff:')) {
+    const mapped = h.slice(7);
+    if (isPrivateOrBlockedIpv4(mapped)) return true;
+    return true;
+  }
   if (
     h.startsWith('fc') ||
     h.startsWith('fd') ||
     h.startsWith('fe80') ||
-    h.startsWith('::ffff:')
+    h.startsWith('fe9') ||
+    h.startsWith('fea') ||
+    h.startsWith('feb') ||
+    h.startsWith('ff')
   ) {
     return true;
   }
@@ -90,8 +107,32 @@ export function assertSafeProviderUrl(apiUrl: string): URL {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Provider API URL must start with https:// or http://');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Provider API URL must not embed credentials.');
+  }
   if (isPrivateOrBlockedHost(parsed.hostname)) {
     throw new Error('Provider API URL cannot target localhost or private network addresses.');
+  }
+  return parsed;
+}
+
+export async function assertResolvedSafeProviderUrl(apiUrl: string): Promise<URL> {
+  const parsed = assertSafeProviderUrl(apiUrl);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(hostname) !== 0) {
+    if (isPrivateOrBlockedHost(hostname)) {
+      throw new Error('Provider API URL cannot target localhost or private network addresses.');
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(hostname, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error('Provider API hostname could not be resolved.');
+  }
+  for (const rec of records) {
+    if (isPrivateOrBlockedHost(rec.address)) {
+      throw new Error('Provider API hostname resolved to a private or restricted IP address.');
+    }
   }
   return parsed;
 }
@@ -136,7 +177,7 @@ export async function callSmmProviderRaw(
   params: Record<string, string | number | undefined>,
   timeoutMs = 20000
 ): Promise<unknown> {
-  const url = assertSafeProviderUrl(apiUrl);
+  const url = await assertResolvedSafeProviderUrl(apiUrl);
 
   const body = new URLSearchParams();
   body.set('key', apiKey);
@@ -151,6 +192,7 @@ export async function callSmmProviderRaw(
   try {
     const res = await fetch(url.toString(), {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'application/json, text/plain, */*',
@@ -159,6 +201,9 @@ export async function callSmmProviderRaw(
       body: body.toString(),
       signal: controller.signal,
     });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`Provider API URL attempted an HTTP redirect (HTTP ${res.status}), which is blocked for security.`);
+    }
     const text = await res.text();
     let parsed: unknown;
     try {

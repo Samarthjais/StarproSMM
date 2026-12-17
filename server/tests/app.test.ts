@@ -12,8 +12,24 @@ process.env.NODE_ENV = 'test';
 
 import { runMigrations } from '../db/migrations.js';
 import { seedDatabase } from '../db/seed.js';
-import { createApp } from '../app.js';
+import { createApp, isAllowedOrigin } from '../app.js';
+import { config } from '../config.js';
 import { sha256 } from '../utils/crypto.js';
+import {
+  DEFAULT_SUPABASE_POOLER,
+  resolvePostgresConfig,
+  sanitizePgError,
+} from '../db/client.js';
+import {
+  assertResolvedSafeProviderUrl,
+  assertSafeProviderUrl,
+  isPrivateOrBlockedHost,
+} from '../services/providerClient.js';
+import crypto from 'node:crypto';
+import { isCleanEmailAddress, sanitizeHeaderText } from '../services/mail.js';
+import { isSupabaseConfigured } from '../services/supabaseClient.js';
+import { computeRazorpaySignature } from '../services/paymentGatewayService.js';
+import { runDueProviderAutoSyncs, syncSingleProvider } from '../services/providerSyncService.js';
 
 class CookieJar {
   cookies = new Map<string, string>();
@@ -774,5 +790,757 @@ describe('StarproSMM Full Integration Suite', () => {
     );
     assert.equal(otherMe.data.user, null);
   });
-});
 
+  it('resolves Supabase pooler parameters, libpq strings, and sanitizes database errors', () => {
+    // 1. PGPASSWORD alone uses Supabase pooler defaults
+    const defaultResolved = resolvePostgresConfig({
+      PGPASSWORD: 'p@ss#word?with/specials',
+    } as NodeJS.ProcessEnv);
+    assert.equal(defaultResolved.configured, true);
+    assert.equal(defaultResolved.source, 'pg_params');
+    assert.equal(defaultResolved.host, DEFAULT_SUPABASE_POOLER.host);
+    assert.equal(defaultResolved.port, 5432);
+    assert.equal(defaultResolved.database, 'postgres');
+    assert.equal(defaultResolved.user, 'postgres.rtozjlngticxogxaqfbe');
+    assert.equal(defaultResolved.poolConfig?.password, 'p@ss#word?with/specials');
+
+    // 2. Explicit discrete PG* overrides
+    const customResolved = resolvePostgresConfig({
+      PGHOST: 'custom-pooler.supabase.com',
+      PGPORT: '6543',
+      PGDATABASE: 'appdb',
+      PGUSER: 'postgres.custom',
+      PGPASSWORD: 'secret@value!',
+      DB_STRICT_POSTGRES: 'true',
+    } as NodeJS.ProcessEnv);
+    assert.equal(customResolved.configured, true);
+    assert.equal(customResolved.strictMode, true);
+    assert.equal(customResolved.host, 'custom-pooler.supabase.com');
+    assert.equal(customResolved.port, 6543);
+    assert.equal(customResolved.database, 'appdb');
+    assert.equal(customResolved.user, 'postgres.custom');
+    assert.equal(customResolved.poolConfig?.password, 'secret@value!');
+
+    // 3. libpq key=value connection parameter string in DATABASE_URL
+    const kvResolved = resolvePostgresConfig({
+      DATABASE_URL:
+        'host=aws-1-ap-south-1.pooler.supabase.com port=5432 dbname=postgres user=postgres.rtozjlngticxogxaqfbe password=kv_secret',
+    } as NodeJS.ProcessEnv);
+    assert.equal(kvResolved.configured, true);
+    assert.equal(kvResolved.source, 'database_url');
+    assert.equal(kvResolved.host, 'aws-1-ap-south-1.pooler.supabase.com');
+    assert.equal(kvResolved.user, 'postgres.rtozjlngticxogxaqfbe');
+    assert.equal(kvResolved.poolConfig?.password, 'kv_secret');
+
+    // 4. Remote host without password stays unconfigured with clear reason
+    const missingPw = resolvePostgresConfig({
+      PGHOST: 'aws-1-ap-south-1.pooler.supabase.com',
+      PGUSER: 'postgres.rtozjlngticxogxaqfbe',
+    } as NodeJS.ProcessEnv);
+    assert.equal(missingPw.configured, false);
+    assert.ok(missingPw.missingReason && missingPw.missingReason.includes('PGPASSWORD'));
+
+    // 5. sanitizePgError removes credentials from URIs and key=value strings
+    const scrubbed = sanitizePgError(
+      new Error(
+        'connect failed for postgresql://postgres.abc:SuperSecretPass@aws-1-ap-south-1.pooler.supabase.com:5432/postgres and password=OtherSecret!'
+      )
+    );
+    assert.equal(scrubbed.includes('SuperSecretPass'), false);
+    assert.equal(scrubbed.includes('OtherSecret!'), false);
+    assert.ok(scrubbed.includes('[redacted-uri]'));
+    assert.ok(scrubbed.includes('password=[redacted]'));
+  });
+
+  it('exposes sanitized pg diagnostics in admin reports and restricts pooler test endpoint to authorized admins', async () => {
+    // Non-admin user is rejected
+    const forbiddenTest = await reqJson(baseUrl, secondUserJar, 'POST', '/api/admin/database/test');
+    assert.equal(forbiddenTest.status, 403);
+
+    // Admin reports includes pg diagnostics without sensitive fields
+    const reports = await reqJson<{
+      database: {
+        dialect: string;
+        pg: {
+          configured: boolean;
+          connected: boolean;
+          host: string | null;
+          port: number | null;
+          database: string | null;
+          user: string | null;
+          password?: string;
+        };
+      };
+    }>(baseUrl, adminJar, 'GET', '/api/admin/reports');
+    assert.equal(reports.status, 200);
+    assert.equal(reports.data.database.dialect, 'sqlite');
+    assert.ok(reports.data.database.pg);
+    assert.equal(reports.data.database.pg.password, undefined);
+
+    // Admin pooler test returns clean diagnostics result when PGPASSWORD is absent in test env
+    const prevPw = process.env.PGPASSWORD;
+    const prevUrl = process.env.DATABASE_URL;
+    delete process.env.PGPASSWORD;
+    delete process.env.DATABASE_URL;
+    try {
+      const probe = await reqJson<{
+        ok: boolean;
+        version: string | null;
+        diagnostics: { configured: boolean; connected: boolean; lastError: string | null };
+        restartRequired: boolean;
+      }>(baseUrl, adminJar, 'POST', '/api/admin/database/test');
+      assert.equal(probe.status, 200);
+      assert.equal(probe.data.ok, false);
+      assert.equal(probe.data.diagnostics.configured, false);
+      assert.ok(probe.data.diagnostics.lastError);
+    } finally {
+      if (prevPw !== undefined) process.env.PGPASSWORD = prevPw;
+      if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    }
+  });
+
+  it('enforces strict CORS origins, CSP, no-store on sensitive endpoints, and /uploads sandbox headers', async () => {
+    assert.equal(isAllowedOrigin('https://evil-clone.vercel.app'), false);
+    assert.equal(isAllowedOrigin('https://evil-clone.onrender.com'), false);
+    assert.equal(isAllowedOrigin('https://evil-clone.run.app'), false);
+    assert.equal(isAllowedOrigin('https://starprosmm.live'), true);
+    assert.equal(isAllowedOrigin('https://www.starprosmm.live'), true);
+
+    const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Origin: 'https://starprosmm.live' },
+    });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.headers.get('access-control-allow-origin'), 'https://starprosmm.live');
+    assert.ok(meRes.headers.get('content-security-policy')?.includes("object-src 'none'"));
+    assert.equal(meRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(meRes.headers.get('cache-control')?.includes('no-store'));
+    assert.equal(meRes.headers.get('referrer-policy'), 'no-referrer');
+
+    const badCors = await fetch(`${baseUrl}/api/public/bootstrap`, {
+      headers: { Origin: 'https://attacker.vercel.app' },
+    });
+    assert.equal(badCors.headers.get('access-control-allow-origin'), null);
+  });
+
+  it('blocks GET on /api/v2, logs invalid API keys, and prevents staff wildcard permission escalation', async () => {
+    const getV2 = await reqJson(
+      baseUrl,
+      null,
+      'GET',
+      `/api/v2?key=${encodeURIComponent(userApiKey)}&action=balance`
+    );
+    assert.equal(getV2.status, 405);
+
+    const badKey = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: 'invalid-key-probe-123',
+      action: 'balance',
+    });
+    assert.equal(badKey.status, 401);
+    const guardRow = await db.queryOne<{ event_type: string }>(
+      "SELECT event_type FROM guard_logs WHERE event_type = 'api_v2_invalid_key' ORDER BY id DESC LIMIT 1"
+    );
+    assert.equal(guardRow?.event_type, 'api_v2_invalid_key');
+
+    // Attempt to create a staff user with wildcard { all: true } and unknown keys
+    const wildcardStaff = await reqJson<{ user: { permissions: Record<string, boolean> } }>(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/admin/users',
+      {
+        username: 'limitedstaff',
+        email: 'limitedstaff@starprosmm.test',
+        password: 'StaffPassword!123',
+        role: 'staff',
+        permissions: { all: true, orders: true, rogue_flag: true },
+      }
+    );
+    assert.equal(wildcardStaff.status, 201);
+    assert.equal(wildcardStaff.data.user.permissions.all, undefined);
+    assert.equal(wildcardStaff.data.user.permissions.rogue_flag, undefined);
+    assert.equal(wildcardStaff.data.user.permissions.orders, true);
+
+    const limitedJar = new CookieJar();
+    const loginRes = await reqJson(baseUrl, limitedJar, 'POST', '/api/auth/login', {
+      identifier: 'limitedstaff',
+      password: 'StaffPassword!123',
+    });
+    assert.equal(loginRes.status, 200);
+
+    // Allowed route works, unpermitted routes stay blocked
+    const ordersOk = await reqJson(baseUrl, limitedJar, 'GET', '/api/admin/orders');
+    assert.equal(ordersOk.status, 200);
+    const settingsBlocked = await reqJson(baseUrl, limitedJar, 'GET', '/api/admin/settings');
+    assert.equal(settingsBlocked.status, 403);
+    const usersBlocked = await reqJson(baseUrl, limitedJar, 'GET', '/api/admin/users');
+    assert.equal(usersBlocked.status, 403);
+  });
+
+  it('blocks SSRF targets, verifies image upload magic bytes, prevents mail header injection, and enforces customer isolation', async () => {
+    // 1. SSRF URL & private host checks
+    assert.equal(isPrivateOrBlockedHost('127.0.0.1'), true);
+    assert.equal(isPrivateOrBlockedHost('169.254.169.254'), true);
+    assert.equal(isPrivateOrBlockedHost('::ffff:127.0.0.1'), true);
+    assert.throws(() => assertSafeProviderUrl('https://user:pass@example.com/api'));
+    await assert.rejects(() => assertResolvedSafeProviderUrl('http://169.254.169.254/latest/meta-data/'));
+    await assert.rejects(() => assertResolvedSafeProviderUrl('http://127.0.0.1:3000/api/health'));
+
+    const ssrfProvider = await reqJson(baseUrl, adminJar, 'POST', '/api/admin/providers', {
+      name: 'MetadataProbe',
+      api_url: 'http://169.254.169.254/latest/meta-data/',
+      api_key: 'test-key',
+    });
+    assert.equal(ssrfProvider.status, 400);
+
+    // 2. Upload magic-byte verification and /uploads sandbox headers
+    const csrfToken = adminJar.get('starpro_csrf') || '';
+    const fakeForm = new FormData();
+    fakeForm.append('target', 'logo_url');
+    fakeForm.append('file', new Blob(['<script>alert(1)</script>'], { type: 'image/png' }), 'evil.png');
+    const badUpload = await fetch(`${baseUrl}/api/admin/settings/upload`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminJar.header(),
+        'X-CSRF-Token': csrfToken,
+      },
+      body: fakeForm,
+    });
+    assert.equal(badUpload.status, 400);
+
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const validForm = new FormData();
+    validForm.append('target', 'logo_url');
+    validForm.append('file', new Blob([pngHeader], { type: 'image/png' }), 'logo.png');
+    const goodUpload = await fetch(`${baseUrl}/api/admin/settings/upload`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminJar.header(),
+        'X-CSRF-Token': csrfToken,
+      },
+      body: validForm,
+    });
+    assert.equal(goodUpload.status, 200);
+    const uploadedData = (await goodUpload.json()) as { url: string };
+    assert.ok(uploadedData.url.startsWith('/uploads/'));
+
+    const assetRes = await fetch(`${baseUrl}${uploadedData.url}`);
+    assert.equal(assetRes.status, 200);
+    assert.equal(assetRes.headers.get('content-security-policy'), "sandbox; default-src 'none'; img-src 'self'");
+    assert.equal(assetRes.headers.get('cross-origin-resource-policy'), 'same-site');
+    assert.equal(assetRes.headers.get('x-content-type-options'), 'nosniff');
+
+    // Clean up uploaded test file
+    const uploadedFile = path.join(config.uploadDir, path.basename(uploadedData.url));
+    if (fs.existsSync(uploadedFile)) fs.unlinkSync(uploadedFile);
+
+    // 3. Mail header injection & URL scheme validation & Supabase sync gate
+    assert.equal(sanitizeHeaderText('Hello\r\nBcc: evil@attacker.test').includes('\n'), false);
+    assert.equal(isCleanEmailAddress('victim@example.com\r\nBcc: evil@attacker.test'), false);
+    assert.equal(config.supabaseAuthSyncEnabled, false);
+    assert.equal(isSupabaseConfigured(), false);
+
+    const badSmtp = await reqJson(baseUrl, adminJar, 'POST', '/api/admin/settings/test-smtp', {
+      to: 'victim@example.com\r\nBcc: evil@attacker.test',
+    });
+    assert.equal(badSmtp.status, 400);
+
+    const badUrlSetting = await reqJson(baseUrl, adminJar, 'PUT', '/api/admin/settings', {
+      whatsapp_url: 'javascript:alert(1)',
+    });
+    assert.equal(badUrlSetting.status, 400);
+
+    // 4. Customer isolation & overdraft rejection (userJar session was rotated in earlier password test)
+    const freshUser1Jar = new CookieJar();
+    const u1Relogin = await reqJson(baseUrl, freshUser1Jar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'UpdatedPass!2026',
+    });
+    assert.equal(u1Relogin.status, 200);
+
+    const u1Tickets = await reqJson<{ tickets: Array<{ id: number }> }>(
+      baseUrl,
+      freshUser1Jar,
+      'GET',
+      '/api/panel/tickets'
+    );
+    assert.equal(u1Tickets.status, 200);
+    const u1TicketId = u1Tickets.data.tickets[0]?.id;
+    assert.ok(u1TicketId);
+    const crossTicketRead = await reqJson(
+      baseUrl,
+      secondUserJar,
+      'GET',
+      `/api/panel/tickets/${u1TicketId}`
+    );
+    assert.equal(crossTicketRead.status, 404);
+
+    const overdraft = await reqJson(baseUrl, secondUserJar, 'POST', '/api/panel/transfer-funds', {
+      recipient: 'creator1',
+      amount: 999999,
+    });
+    assert.equal(overdraft.status, 400);
+  });
+
+  it('configures payment gateways securely, runs Stripe checkout + signed webhook idempotently, and verifies Razorpay signatures', async () => {
+    // 1. Admin creates Stripe and Razorpay gateways with encrypted credentials
+    const stripeCreate = await reqJson<{ id: number; slug: string }>(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/admin/payment-methods',
+      {
+        name: 'Stripe Test Gateway',
+        type: 'stripe',
+        min_amount: 5,
+        max_amount: 5000,
+        fee_pct: 2,
+        bonus_pct: 5,
+        is_active: true,
+        config: {
+          publishable_key: 'pk_test_starpro_123',
+          secret_key: 'sk_test_starpro_secret_999',
+          webhook_secret: 'whsec_starpro_test_secret_abc',
+        },
+      }
+    );
+    assert.equal(stripeCreate.status, 201);
+    const stripeMethodId = stripeCreate.data.id;
+    assert.ok(stripeMethodId > 0);
+
+    const rzpCreate = await reqJson<{ id: number; slug: string }>(
+      baseUrl,
+      adminJar,
+      'POST',
+      '/api/admin/payment-methods',
+      {
+        name: 'Razorpay UPI & Cards',
+        type: 'razorpay',
+        min_amount: 5,
+        max_amount: 5000,
+        fee_pct: 0,
+        bonus_pct: 0,
+        is_active: true,
+        config: {
+          currency: 'INR',
+          key_id: 'rzp_test_starpro_key',
+          key_secret: 'rzp_test_starpro_secret_xyz',
+        },
+      }
+    );
+    assert.equal(rzpCreate.status, 201);
+    const rzpMethodId = rzpCreate.data.id;
+    assert.ok(rzpMethodId > 0);
+
+    // Admin listing shows configuration flags cleanly without raw secrets
+    const adminMethods = await reqJson<{
+      methods: Array<{
+        id: number;
+        is_automated: boolean;
+        is_configured: boolean;
+        secrets_status: Record<string, boolean>;
+        config_enc?: string;
+        secret_key?: string;
+      }>;
+    }>(baseUrl, adminJar, 'GET', '/api/admin/payment-methods');
+    assert.equal(adminMethods.status, 200);
+    const stripeAdminRow = adminMethods.data.methods.find((m) => m.id === stripeMethodId);
+    const rzpAdminRow = adminMethods.data.methods.find((m) => m.id === rzpMethodId);
+    assert.ok(stripeAdminRow);
+    assert.ok(rzpAdminRow);
+    assert.equal(stripeAdminRow.is_automated, true);
+    assert.equal(stripeAdminRow.is_configured, true);
+    assert.equal(stripeAdminRow.secrets_status.secret_key_set, true);
+    assert.equal(stripeAdminRow.secrets_status.webhook_secret_set, true);
+    assert.equal(stripeAdminRow.secret_key, undefined);
+    assert.equal(stripeAdminRow.config_enc, undefined);
+    assert.equal(rzpAdminRow.is_configured, true);
+    assert.equal(rzpAdminRow.secrets_status.key_secret_set, true);
+    const adminSerialized = JSON.stringify(adminMethods.data.methods);
+    assert.equal(adminSerialized.includes('sk_test_starpro_secret_999'), false);
+    assert.equal(adminSerialized.includes('whsec_starpro_test_secret_abc'), false);
+    assert.equal(adminSerialized.includes('rzp_test_starpro_secret_xyz'), false);
+
+    // 2. Customer listing must never leak secret keys or webhook secrets
+    const freshUserJar = new CookieJar();
+    const u1Login = await reqJson(baseUrl, freshUserJar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'UpdatedPass!2026',
+    });
+    assert.equal(u1Login.status, 200);
+
+    const methodsList = await reqJson<{ methods: Array<Record<string, unknown>> }>(
+      baseUrl,
+      freshUserJar,
+      'GET',
+      '/api/panel/funds/methods'
+    );
+    assert.equal(methodsList.status, 200);
+    const serialized = JSON.stringify(methodsList.data.methods);
+    assert.equal(serialized.includes('sk_test_starpro_secret_999'), false);
+    assert.equal(serialized.includes('whsec_starpro_test_secret_abc'), false);
+    assert.equal(serialized.includes('rzp_test_starpro_secret_xyz'), false);
+
+    // Automated gateway rejects manual /funds/deposit submission
+    const manualAttemptOnStripe = await reqJson(baseUrl, freshUserJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: stripeMethodId,
+      amount: 20,
+      transaction_ref: 'FAKE_REF',
+    });
+    assert.equal(manualAttemptOnStripe.status, 400);
+
+    const beforeProfile = await reqJson<{ user: { balance: number } }>(
+      baseUrl,
+      freshUserJar,
+      'GET',
+      '/api/auth/me'
+    );
+    const initialBalance = Number(beforeProfile.data.user.balance);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === 'https://api.stripe.com/v1/checkout/sessions') {
+        return new Response(
+          JSON.stringify({
+            id: 'cs_test_session_001',
+            url: 'https://checkout.stripe.com/c/pay/cs_test_session_001',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr === 'https://api.razorpay.com/v1/orders') {
+        return new Response(
+          JSON.stringify({
+            id: 'order_rzp_test_001',
+            amount: 84000,
+            currency: 'INR',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      // 3. Stripe checkout initiation + signed webhook delivery + replay protection
+      const stripeCheckout = await reqJson<{
+        action: string;
+        paymentId: number;
+        totalCredited: number;
+        sessionId: string;
+      }>(baseUrl, freshUserJar, 'POST', '/api/panel/funds/checkout', {
+        method_id: stripeMethodId,
+        amount: 100,
+      });
+      assert.equal(stripeCheckout.status, 201);
+      assert.equal(stripeCheckout.data.action, 'redirect');
+      assert.equal(stripeCheckout.data.sessionId, 'cs_test_session_001');
+      // $100 + 5% bonus ($5) - 2% fee ($2) = $103
+      assert.equal(stripeCheckout.data.totalCredited, 103);
+
+      const stripePayload = JSON.stringify({
+        type: 'checkout.session.completed',
+        data: {
+          object: {
+            id: 'cs_test_session_001',
+            payment_status: 'paid',
+            amount_total: 10000,
+            payment_intent: 'pi_test_999',
+            metadata: { payment_id: String(stripeCheckout.data.paymentId) },
+          },
+        },
+      });
+
+      // Invalid Stripe webhook signature must return 401
+      const badWebhook = await origFetch(`${baseUrl}/api/webhooks/stripe/${stripeMethodId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': 't=1700000000,v1=deadbeef',
+        },
+        body: stripePayload,
+      });
+      assert.equal(badWebhook.status, 401);
+
+      // Valid signed Stripe webhook credits wallet
+      const ts = Math.floor(Date.now() / 1000);
+      const validSig = crypto
+        .createHmac('sha256', 'whsec_starpro_test_secret_abc')
+        .update(`${ts}.${stripePayload}`)
+        .digest('hex');
+      const goodWebhook = await origFetch(`${baseUrl}/api/webhooks/stripe/${stripeMethodId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': `t=${ts},v1=${validSig}`,
+        },
+        body: stripePayload,
+      });
+      assert.equal(goodWebhook.status, 200);
+
+      // Replay same signed webhook must remain idempotent (no double credit)
+      const replayWebhook = await origFetch(`${baseUrl}/api/webhooks/stripe/${stripeMethodId}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Stripe-Signature': `t=${ts},v1=${validSig}`,
+        },
+        body: stripePayload,
+      });
+      assert.equal(replayWebhook.status, 200);
+
+      const afterStripe = await reqJson<{ user: { balance: number } }>(
+        baseUrl,
+        freshUserJar,
+        'GET',
+        '/api/auth/me'
+      );
+      assert.equal(
+        Number((Number(afterStripe.data.user.balance) - initialBalance).toFixed(2)),
+        103
+      );
+
+      // 4. Razorpay modal order creation + signature verification
+      const rzpCheckout = await reqJson<{
+        action: string;
+        paymentId: number;
+        orderId: string;
+        keyId: string;
+        currency: string;
+      }>(baseUrl, freshUserJar, 'POST', '/api/panel/funds/checkout', {
+        method_id: rzpMethodId,
+        amount: 10,
+      });
+      assert.equal(rzpCheckout.status, 201);
+      assert.equal(rzpCheckout.data.action, 'razorpay_modal');
+      assert.equal(rzpCheckout.data.orderId, 'order_rzp_test_001');
+      assert.equal(rzpCheckout.data.keyId, 'rzp_test_starpro_key');
+      assert.equal(rzpCheckout.data.currency, 'INR');
+
+      const badRzpVerify = await reqJson(baseUrl, freshUserJar, 'POST', '/api/panel/funds/verify', {
+        payment_id: rzpCheckout.data.paymentId,
+        razorpay_order_id: 'order_rzp_test_001',
+        razorpay_payment_id: 'pay_rzp_test_555',
+        razorpay_signature: 'tampered_signature',
+      });
+      assert.equal(badRzpVerify.status, 400);
+
+      const validRzpSig = computeRazorpaySignature(
+        'order_rzp_test_001',
+        'pay_rzp_test_555',
+        'rzp_test_starpro_secret_xyz'
+      );
+      const goodRzpVerify = await reqJson<{ status: string; credited: number }>(
+        baseUrl,
+        freshUserJar,
+        'POST',
+        '/api/panel/funds/verify',
+        {
+          payment_id: rzpCheckout.data.paymentId,
+          razorpay_order_id: 'order_rzp_test_001',
+          razorpay_payment_id: 'pay_rzp_test_555',
+          razorpay_signature: validRzpSig,
+        }
+      );
+      assert.equal(goodRzpVerify.status, 200);
+      assert.equal(goodRzpVerify.data.status, 'completed');
+      assert.equal(goodRzpVerify.data.credited, 10);
+
+      const afterRzp = await reqJson<{ user: { balance: number } }>(
+        baseUrl,
+        freshUserJar,
+        'GET',
+        '/api/auth/me'
+      );
+      assert.equal(
+        Number((Number(afterRzp.data.user.balance) - initialBalance).toFixed(2)),
+        113
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('auto-imports, auto-updates, soft-disables removed upstream provider services, and enforces CRON_SECRET', async () => {
+    // Public IP literal bypasses DNS flakiness while preserving SSRF private-network blocking
+    const remoteApiUrl = 'https://93.184.216.34/api/v2';
+
+    let remoteCatalog = [
+      {
+        service: '501',
+        name: 'Instagram Real Followers [Fast]',
+        category: 'Instagram Synced',
+        type: 'Default',
+        rate: '2.00',
+        min: '100',
+        max: '25000',
+        refill: true,
+        cancel: true,
+        dripfeed: false,
+        desc: 'Synced v1 description',
+      },
+      {
+        service: '502',
+        name: 'YouTube Views High Retention',
+        category: 'YouTube Synced',
+        type: 'Default',
+        rate: '4.00',
+        min: '500',
+        max: '50000',
+        refill: false,
+        cancel: false,
+        dripfeed: true,
+      },
+    ];
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === remoteApiUrl) {
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+        const params = new URLSearchParams(bodyText);
+        assert.equal(params.get('key'), 'upstream_secret_key_777');
+        const action = params.get('action');
+        if (action === 'balance') {
+          return new Response(JSON.stringify({ balance: '142.50', currency: 'USD' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'services') {
+          return new Response(JSON.stringify(remoteCatalog), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const prevCronSecret = config.cronSecret;
+    config.cronSecret = 'test_cron_secret_xyz_123';
+
+    try {
+      // 1. Creating provider with auto_import_new = true checks balance and auto-imports 2 services with 50% markup
+      const createProv = await reqJson<{
+        id: number;
+        balance: number;
+        imported_services: number;
+      }>(baseUrl, adminJar, 'POST', '/api/admin/providers', {
+        name: 'Permitted Upstream Provider',
+        api_url: remoteApiUrl,
+        api_key: 'upstream_secret_key_777',
+        auto_sync_enabled: true,
+        sync_interval_minutes: 15,
+        auto_disable_missing: true,
+        auto_import_new: true,
+        default_markup_pct: 50,
+      });
+      assert.equal(createProv.status, 201);
+      const providerId = createProv.data.id;
+      assert.ok(providerId > 0);
+      assert.equal(createProv.data.balance, 142.5);
+      assert.equal(createProv.data.imported_services, 2);
+
+      // Admin provider listing shows auto-sync metadata cleanly
+      const listProv = await reqJson<{
+        providers: Array<{
+          id: number;
+          auto_sync_enabled: number;
+          sync_interval_minutes: number;
+          service_count: number;
+        }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/providers');
+      const createdProvRow = listProv.data.providers.find((p) => p.id === providerId);
+      assert.ok(createdProvRow);
+      assert.equal(Number(createdProvRow.auto_sync_enabled), 1);
+      assert.equal(Number(createdProvRow.sync_interval_minutes), 15);
+      assert.equal(Number(createdProvRow.service_count), 2);
+
+      // Force explicit syncSingleProvider call and inspect public services catalog
+      await syncSingleProvider(db, providerId);
+
+      const publicList1 = await reqJson<{
+        services: Array<{
+          name: string;
+          rate_per_1000: number;
+          min_qty: number;
+          provider_service_id: string | null;
+        }>;
+      }>(baseUrl, null, 'GET', '/api/public/services');
+      assert.equal(publicList1.status, 200);
+      const igSynced = publicList1.data.services.find((s) => s.name === 'Instagram Real Followers [Fast]');
+      const ytSynced = publicList1.data.services.find((s) => s.name === 'YouTube Views High Retention');
+      assert.ok(igSynced);
+      assert.ok(ytSynced);
+      // $2.00 + 50% markup = $3.00, $4.00 + 50% markup = $6.00
+      assert.equal(Number(igSynced.rate_per_1000), 3);
+      assert.equal(Number(ytSynced.rate_per_1000), 6);
+
+      // 2. Upstream updates service 501 price/name/min and removes service 502; mark provider due
+      remoteCatalog = [
+        {
+          service: '501',
+          name: 'Instagram Real Followers [Ultra Fast]',
+          category: 'Instagram Synced',
+          type: 'Default',
+          rate: '3.00',
+          min: '200',
+          max: '40000',
+          refill: true,
+          cancel: false,
+          dripfeed: false,
+          desc: 'Synced v2 description',
+        },
+      ];
+      await db.execute(
+        "UPDATE providers SET last_service_sync_at = '2020-01-01 00:00:00' WHERE id = ?",
+        [providerId]
+      );
+
+      // Unauthorized cron must return 401
+      const badCron = await origFetch(`${baseUrl}/api/cron/sync-providers`, {
+        method: 'GET',
+        headers: { Authorization: 'Bearer wrong-secret' },
+      });
+      assert.equal(badCron.status, 401);
+
+      // Valid CRON_SECRET runs due auto-sync
+      const goodCron = await origFetch(`${baseUrl}/api/cron/sync-providers`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.cronSecret}` },
+      });
+      assert.equal(goodCron.status, 200);
+      const cronJson = (await goodCron.json()) as {
+        ok: boolean;
+        synced_providers: number;
+        services_updated: number;
+        services_disabled: number;
+      };
+      assert.equal(cronJson.ok, true);
+      assert.equal(cronJson.synced_providers, 1);
+      assert.equal(cronJson.services_updated, 1);
+      assert.equal(cronJson.services_disabled, 1);
+
+      // Verify updated service rate ($3.00 + 50% = $4.50) and soft-disabled removed service
+      const publicList2 = await reqJson<{
+        services: Array<{ name: string; rate_per_1000: number; min_qty: number }>;
+      }>(baseUrl, null, 'GET', '/api/public/services');
+      const igUpdated = publicList2.data.services.find(
+        (s) => s.name === 'Instagram Real Followers [Ultra Fast]'
+      );
+      const ytRemoved = publicList2.data.services.find((s) => s.name === 'YouTube Views High Retention');
+      assert.ok(igUpdated);
+      assert.equal(Number(igUpdated.rate_per_1000), 4.5);
+      assert.equal(Number(igUpdated.min_qty), 200);
+      assert.equal(ytRemoved, undefined);
+
+      // Non-due subsequent scheduler run skips provider cleanly
+      const secondAutoCheck = await runDueProviderAutoSyncs(db);
+      assert.equal(secondAutoCheck.due_providers, 0);
+    } finally {
+      config.cronSecret = prevCronSecret;
+      globalThis.fetch = origFetch;
+    }
+  });
+});

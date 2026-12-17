@@ -311,6 +311,9 @@ export function AdminServicesTab() {
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
   const [catName, setCatName] = useState('');
   const [providers, setProviders] = useState<Array<Record<string, unknown>>>([]);
+  const [search, setSearch] = useState('');
+  const [filterCat, setFilterCat] = useState<string>('all');
+  const [syncingAll, setSyncingAll] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [svcForm, setSvcForm] = useState({
     category_id: 0,
@@ -411,6 +414,45 @@ export function AdminServicesTab() {
     }
   }
 
+  async function refreshFromPermittedProviders() {
+    setSyncingAll(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        synced_providers: number;
+        services_updated: number;
+        services_imported: number;
+        services_disabled: number;
+        errors: string[];
+      }>('/api/admin/providers/sync-all', { method: 'POST' });
+      setFeedback({
+        ok: res.errors.length === 0,
+        text: `Synced ${res.synced_providers} permitted provider(s): ${res.services_updated} updated, ${res.services_imported} new imported, ${res.services_disabled} missing disabled.${
+          res.errors.length > 0 ? ` Warnings: ${res.errors.slice(0, 2).join('; ')}` : ''
+        }`,
+      });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to sync providers.' });
+    } finally {
+      setSyncingAll(false);
+    }
+  }
+
+  const filteredServices = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return services.filter((s) => {
+      if (filterCat !== 'all' && String(s.category_id) !== filterCat) return false;
+      if (!q) return true;
+      return (
+        String(s.name).toLowerCase().includes(q) ||
+        String(s.category_name).toLowerCase().includes(q) ||
+        String(s.provider_name || '').toLowerCase().includes(q) ||
+        String(s.id) === q
+      );
+    });
+  }, [services, search, filterCat]);
+
   return (
     <div className="space-y-6">
       {feedback && (
@@ -428,7 +470,7 @@ export function AdminServicesTab() {
         <form onSubmit={addCategory} className="lg:col-span-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs">
           <div className="font-semibold text-sm">Add Category</div>
           <input required placeholder="Category name" value={catName} onChange={(e) => setCatName(e.target.value)} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
-          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">Create Category</button>
+          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">Create Category</button>
           <div className="pt-2 space-y-1 max-h-44 overflow-y-auto">
             {categories.map((c) => (
               <div key={String(c.id)} className="flex justify-between items-center border-t border-slate-800 pt-1.5">
@@ -489,8 +531,40 @@ export function AdminServicesTab() {
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.refill_enabled} onChange={(e) => setSvcForm({ ...svcForm, refill_enabled: e.target.checked })} /> Refill</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.cancel_enabled} onChange={(e) => setSvcForm({ ...svcForm, cancel_enabled: e.target.checked })} /> Cancel</label>
           </div>
-          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">Create Service</button>
+          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">Create Service</button>
         </form>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search ID, service, provider..."
+            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 w-60"
+          />
+          <select
+            value={filterCat}
+            onChange={(e) => setFilterCat(e.target.value)}
+            className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-2"
+          >
+            <option value="all">All Categories ({categories.length})</option>
+            {categories.map((c) => (
+              <option key={String(c.id)} value={String(c.id)}>
+                {String(c.name)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <button
+          type="button"
+          disabled={syncingAll}
+          onClick={() => void refreshFromPermittedProviders()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+          {syncingAll ? 'Syncing Providers...' : 'Refresh Synced Services'}
+        </button>
       </div>
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
@@ -499,38 +573,68 @@ export function AdminServicesTab() {
             <tr>
               <th className="p-3">ID</th>
               <th className="p-3">Service</th>
-              <th className="p-3">Type</th>
-              <th className="p-3">Rate / 1K</th>
+              <th className="p-3">Source Provider</th>
+              <th className="p-3 text-right">Cost / 1K</th>
+              <th className="p-3 text-right">Retail / 1K</th>
               <th className="p-3">Status</th>
-              <th className="p-3">Actions</th>
+              <th className="p-3 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/70">
-            {services.map((s) => (
-              <tr key={String(s.id)}>
-                <td className="p-3 font-mono">#{String(s.id)}</td>
+            {filteredServices.map((s) => (
+              <tr key={String(s.id)} className="hover:bg-slate-800/30">
+                <td className="p-3 font-mono tabular-nums text-slate-400">#{String(s.id)}</td>
                 <td className="p-3">
-                  <div className="font-semibold">{String(s.name)}</div>
-                  <div className="text-slate-400">{String(s.category_name)}</div>
+                  <div className="font-semibold text-slate-100">{String(s.name)}</div>
+                  <div className="text-slate-400">
+                    {String(s.category_name)} • {String(s.package_type)} • Min/Max:{' '}
+                    <span className="tabular-nums">{Number(s.min_qty).toLocaleString()}–{Number(s.max_qty).toLocaleString()}</span>
+                  </div>
                 </td>
-                <td className="p-3">{String(s.package_type)}</td>
-                <td className="p-3 font-semibold">${Number(s.rate_per_1000).toFixed(2)}</td>
+                <td className="p-3">
+                  {s.provider_name ? (
+                    <div>
+                      <span className="text-cyan-300 font-medium">{String(s.provider_name)}</span>
+                      <div className="text-[11px] font-mono text-slate-400">
+                        Remote #{String(s.provider_service_id || '-')} •{' '}
+                        {Number(s.sync_price) === 1 ? `Auto (+${Number(s.markup_pct || 0)}%)` : 'Fixed price'}
+                      </div>
+                    </div>
+                  ) : (
+                    <span className="text-slate-500">Manual</span>
+                  )}
+                </td>
+                <td className="p-3 text-right font-mono tabular-nums text-slate-400">
+                  ${Number(s.provider_rate || 0).toFixed(4)}
+                </td>
+                <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-300">
+                  ${Number(s.rate_per_1000).toFixed(4)}
+                </td>
                 <td className="p-3">
                   <button
                     type="button"
                     onClick={() => void toggleService(Number(s.id), Boolean(s.is_active))}
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] ${s.is_active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}`}
+                    className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                      s.is_active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                    }`}
                   >
                     {s.is_active ? 'Active' : 'Disabled'}
                   </button>
                 </td>
-                <td className="p-3">
+                <td className="p-3 text-right">
                   <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-400 hover:text-rose-300">
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </td>
               </tr>
             ))}
+            {filteredServices.length === 0 && (
+              <tr>
+                <td colSpan={7} className="p-6 text-center text-slate-400">
+                  No services match the current filter. Connect a provider or create a service above.
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -556,17 +660,32 @@ interface RemoteServiceItem {
 export function AdminProvidersTab() {
   const [providers, setProviders] = useState<Array<Record<string, unknown>>>([]);
   const [categories, setCategories] = useState<Array<{ id: number; name: string }>>([]);
-  const [form, setForm] = useState({ name: '', api_url: '', api_key: '' });
+  const [form, setForm] = useState({
+    name: '',
+    api_url: '',
+    api_key: '',
+    auto_sync_enabled: true,
+    sync_interval_minutes: '15',
+    default_markup_pct: '25',
+    auto_disable_missing: true,
+    auto_import_new: false,
+  });
   const [editing, setEditing] = useState<{
     id: number;
     name: string;
     api_url: string;
     api_key: string;
     status: string;
+    auto_sync_enabled: boolean;
+    sync_interval_minutes: string;
+    default_markup_pct: string;
+    auto_disable_missing: boolean;
+    auto_import_new: boolean;
   } | null>(null);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
 
   // Remote catalog import browser state
   const [browseProvider, setBrowseProvider] = useState<{ id: number; name: string } | null>(null);
@@ -605,16 +724,42 @@ export function AdminProvidersTab() {
     setMsg('');
     setError('');
     try {
-      const res = await apiFetch<{ id: number; balance?: number; currency?: string; warning?: string }>(
-        '/api/admin/providers',
-        { method: 'POST', body: JSON.stringify(form) }
-      );
-      setForm({ name: '', api_url: '', api_key: '' });
+      const res = await apiFetch<{
+        id: number;
+        balance?: number;
+        currency?: string;
+        imported_services?: number;
+        warning?: string;
+      }>('/api/admin/providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: form.name,
+          api_url: form.api_url,
+          api_key: form.api_key,
+          auto_sync_enabled: form.auto_sync_enabled,
+          sync_interval_minutes: Number(form.sync_interval_minutes || 15),
+          default_markup_pct: Number(form.default_markup_pct || 25),
+          auto_disable_missing: form.auto_disable_missing,
+          auto_import_new: form.auto_import_new,
+        }),
+      });
+      setForm({
+        name: '',
+        api_url: '',
+        api_key: '',
+        auto_sync_enabled: true,
+        sync_interval_minutes: '15',
+        default_markup_pct: '25',
+        auto_disable_missing: true,
+        auto_import_new: false,
+      });
       if (res.warning) {
-        setMsg(`Provider #${res.id} saved, but initial balance check returned: ${res.warning}`);
+        setMsg(`Provider #${res.id} saved, note: ${res.warning}`);
       } else {
         setMsg(
-          `Provider #${res.id} connected! Balance: ${Number(res.balance || 0).toFixed(2)} ${res.currency || 'USD'}`
+          `Provider #${res.id} connected! Balance: ${Number(res.balance || 0).toFixed(2)} ${res.currency || 'USD'}${
+            res.imported_services ? ` • Imported ${res.imported_services} services automatically.` : ''
+          }`
         );
       }
       await load();
@@ -636,13 +781,46 @@ export function AdminProvidersTab() {
           api_url: editing.api_url,
           api_key: editing.api_key || undefined,
           status: editing.status,
+          auto_sync_enabled: editing.auto_sync_enabled,
+          sync_interval_minutes: Number(editing.sync_interval_minutes || 15),
+          default_markup_pct: Number(editing.default_markup_pct || 25),
+          auto_disable_missing: editing.auto_disable_missing,
+          auto_import_new: editing.auto_import_new,
         }),
       });
       setEditing(null);
-      setMsg('Provider settings updated.');
+      setMsg('Provider settings and auto-sync schedule updated.');
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update provider.');
+    }
+  }
+
+  async function syncAllPermitted() {
+    setMsg('');
+    setError('');
+    setSyncingAll(true);
+    try {
+      const res = await apiFetch<{
+        checked_providers: number;
+        synced_providers: number;
+        services_updated: number;
+        services_imported: number;
+        services_disabled: number;
+        orders_updated: number;
+        errors: string[];
+      }>('/api/admin/providers/sync-all', { method: 'POST' });
+      setMsg(
+        `Refreshed ${res.synced_providers}/${res.checked_providers} providers: ${res.services_updated} services updated, ${res.services_imported} new imported, ${res.services_disabled} missing disabled, ${res.orders_updated} orders updated.`
+      );
+      if (res.errors.length > 0) {
+        setError(res.errors.slice(0, 3).join(' | '));
+      }
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sync all providers failed.');
+    } finally {
+      setSyncingAll(false);
     }
   }
 
@@ -692,12 +870,16 @@ export function AdminProvidersTab() {
     setError('');
     setBusyId(id);
     try {
-      const res = await apiFetch<{ updated: number; total: number; missing_remote: number }>(
-        `/api/admin/providers/${id}/sync-services`,
-        { method: 'POST', body: JSON.stringify({}) }
-      );
+      const res = await apiFetch<{
+        updated: number;
+        imported: number;
+        disabled: number;
+        total: number;
+        missing_remote: number;
+        orders_updated: number;
+      }>(`/api/admin/providers/${id}/sync-services`, { method: 'POST', body: JSON.stringify({}) });
       setMsg(
-        `${name}: Synced ${res.updated} of ${res.total} linked services (live cost, min/max & markup pricing updated).`
+        `${name}: Synced ${res.updated}/${res.total} linked services (${res.imported} imported, ${res.disabled} missing disabled, ${res.orders_updated} orders updated).`
       );
       await load();
     } catch (err) {
@@ -821,36 +1003,102 @@ export function AdminProvidersTab() {
         </div>
       )}
 
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="text-slate-400">
+          Connect external SMM API v2 providers, allow automatic refreshes, and keep catalog rates synced.
+        </div>
+        <button
+          type="button"
+          disabled={syncingAll}
+          onClick={() => void syncAllPermitted()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+          {syncingAll ? 'Refreshing Providers...' : 'Sync All Permitted Providers'}
+        </button>
+      </div>
+
       <form
         onSubmit={addProvider}
-        className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 grid sm:grid-cols-4 gap-2 text-xs"
+        className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs"
       >
-        <input
-          required
-          placeholder="Provider Name (e.g. JustAnotherPanel)"
-          value={form.name}
-          onChange={(e) => setForm({ ...form, name: e.target.value })}
-          className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
-        />
-        <input
-          required
-          type="url"
-          placeholder="API v2 URL (https://provider.com/api/v2)"
-          value={form.api_url}
-          onChange={(e) => setForm({ ...form, api_url: e.target.value })}
-          className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
-        />
-        <input
-          required
-          type="password"
-          placeholder="Provider API Key"
-          value={form.api_key}
-          onChange={(e) => setForm({ ...form, api_key: e.target.value })}
-          className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
-        />
-        <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">
-          Connect Provider
-        </button>
+        <div className="grid sm:grid-cols-4 gap-2">
+          <input
+            required
+            placeholder="Provider Name (e.g. JustAnotherPanel)"
+            value={form.name}
+            onChange={(e) => setForm({ ...form, name: e.target.value })}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+          />
+          <input
+            required
+            type="url"
+            placeholder="API v2 URL (https://provider.com/api/v2)"
+            value={form.api_url}
+            onChange={(e) => setForm({ ...form, api_url: e.target.value })}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+          />
+          <input
+            required
+            type="password"
+            placeholder="Provider API Key"
+            value={form.api_key}
+            onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+          />
+          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">
+            Connect Provider
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-4 border-t border-slate-800/80 pt-2.5 text-slate-300">
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={form.auto_sync_enabled}
+              onChange={(e) => setForm({ ...form, auto_sync_enabled: e.target.checked })}
+            />
+            Permit Auto-Refresh
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <span className="text-slate-400">Every</span>
+            <input
+              type="number"
+              min="1"
+              max="1440"
+              value={form.sync_interval_minutes}
+              onChange={(e) => setForm({ ...form, sync_interval_minutes: e.target.value })}
+              className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+            />
+            <span className="text-slate-400">min</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <span className="text-slate-400">Default Markup %</span>
+            <input
+              type="number"
+              min="0"
+              max="5000"
+              value={form.default_markup_pct}
+              onChange={(e) => setForm({ ...form, default_markup_pct: e.target.value })}
+              className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+            />
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={form.auto_disable_missing}
+              onChange={(e) => setForm({ ...form, auto_disable_missing: e.target.checked })}
+            />
+            Disable Removed Services
+          </label>
+          <label className="inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={form.auto_import_new}
+              onChange={(e) => setForm({ ...form, auto_import_new: e.target.checked })}
+            />
+            Auto-Import All New Services
+          </label>
+        </div>
       </form>
 
       {editing && (
@@ -896,7 +1144,56 @@ export function AdminProvidersTab() {
               <option value="inactive">Inactive</option>
             </select>
           </div>
-          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">
+          <div className="flex flex-wrap items-center gap-4 border-t border-slate-800 pt-2.5 text-slate-300">
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={editing.auto_sync_enabled}
+                onChange={(e) => setEditing({ ...editing, auto_sync_enabled: e.target.checked })}
+              />
+              Permit Auto-Refresh
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <span className="text-slate-400">Every</span>
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                value={editing.sync_interval_minutes}
+                onChange={(e) => setEditing({ ...editing, sync_interval_minutes: e.target.value })}
+                className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+              />
+              <span className="text-slate-400">min</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <span className="text-slate-400">Default Markup %</span>
+              <input
+                type="number"
+                min="0"
+                max="5000"
+                value={editing.default_markup_pct}
+                onChange={(e) => setEditing({ ...editing, default_markup_pct: e.target.value })}
+                className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-center tabular-nums"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={editing.auto_disable_missing}
+                onChange={(e) => setEditing({ ...editing, auto_disable_missing: e.target.checked })}
+              />
+              Disable Removed Services
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={editing.auto_import_new}
+                onChange={(e) => setEditing({ ...editing, auto_import_new: e.target.checked })}
+              />
+              Auto-Import New Services
+            </label>
+          </div>
+          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">
             Save Changes
           </button>
         </form>
@@ -907,9 +1204,10 @@ export function AdminProvidersTab() {
           <thead className="border-b border-slate-800 text-slate-400">
             <tr>
               <th className="p-3">Provider</th>
-              <th className="p-3">API URL</th>
-              <th className="p-3">Balance</th>
-              <th className="p-3">Services</th>
+              <th className="p-3">API Endpoint</th>
+              <th className="p-3 text-right">Balance</th>
+              <th className="p-3">Auto-Sync Schedule</th>
+              <th className="p-3 text-right">Services</th>
               <th className="p-3">Status</th>
               <th className="p-3">Actions</th>
             </tr>
@@ -919,19 +1217,38 @@ export function AdminProvidersTab() {
               const id = Number(p.id);
               const name = String(p.name);
               const busy = busyId === id;
+              const autoSync = Boolean(p.auto_sync_enabled) && String(p.status) === 'active';
               return (
-                <tr key={id}>
+                <tr key={id} className="hover:bg-slate-800/30">
                   <td className="p-3">
-                    <div className="font-semibold">{name}</div>
-                    {Boolean(p.last_sync_at) && (
-                      <div className="text-[11px] text-slate-500">Sync: {String(p.last_sync_at)}</div>
+                    <div className="font-semibold text-slate-100">{name}</div>
+                    {Boolean(p.last_service_sync_at || p.last_sync_at) && (
+                      <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                        Last sync: {String(p.last_service_sync_at || p.last_sync_at)}
+                      </div>
+                    )}
+                    {Boolean(p.last_sync_error) && (
+                      <div className="text-[11px] text-rose-400 mt-0.5 max-w-[220px] truncate" title={String(p.last_sync_error)}>
+                        Error: {String(p.last_sync_error)}
+                      </div>
                     )}
                   </td>
-                  <td className="p-3 font-mono text-cyan-300 max-w-[220px] truncate">{String(p.api_url)}</td>
-                  <td className="p-3 font-semibold text-emerald-300">
+                  <td className="p-3 font-mono text-cyan-300 max-w-[200px] truncate">{String(p.api_url)}</td>
+                  <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-300">
                     {Number(p.balance || 0).toFixed(2)} {String(p.currency || 'USD')}
                   </td>
-                  <td className="p-3">{Number(p.service_count || 0)}</td>
+                  <td className="p-3">
+                    <div className={`font-medium tabular-nums ${autoSync ? 'text-emerald-300' : 'text-slate-400'}`}>
+                      {autoSync ? `Every ${Number(p.sync_interval_minutes || 15)}m` : 'Paused'}
+                    </div>
+                    <div className="text-[11px] text-slate-500 tabular-nums">
+                      Markup +{Number(p.default_markup_pct ?? 25)}% •{' '}
+                      {Boolean(p.auto_import_new) ? 'Auto-import ON' : 'Manual import'}
+                    </div>
+                  </td>
+                  <td className="p-3 text-right font-mono tabular-nums">
+                    {Number(p.active_service_count ?? p.service_count ?? 0)} / {Number(p.service_count || 0)}
+                  </td>
                   <td className="p-3">
                     <StatusBadge status={String(p.status || 'active')} />
                   </td>
@@ -941,7 +1258,7 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void testProvider(id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 hover:bg-slate-800 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} /> Balance
                       </button>
@@ -949,23 +1266,23 @@ export function AdminProvidersTab() {
                         type="button"
                         disabled={busy}
                         onClick={() => void openServiceBrowser(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-500/30 px-2 py-1 hover:bg-indigo-500/30 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-500/30 px-2 py-1 hover:bg-indigo-500/30 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
-                        <Download className="h-3 w-3" /> Import Services
+                        <Download className="h-3 w-3" /> Browse & Import
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void syncProviderServices(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 text-cyan-300 px-2 py-1 hover:bg-cyan-500/10 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 text-cyan-300 px-2 py-1 hover:bg-cyan-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
-                        Sync Prices
+                        Sync Now
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() => void syncProviderOrdersNow(id, name)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 text-emerald-300 px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 text-emerald-300 px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         Sync Orders
                       </button>
@@ -978,10 +1295,16 @@ export function AdminProvidersTab() {
                             api_url: String(p.api_url),
                             api_key: '',
                             status: String(p.status || 'active'),
+                            auto_sync_enabled: p.auto_sync_enabled !== undefined ? Boolean(p.auto_sync_enabled) : true,
+                            sync_interval_minutes: String(p.sync_interval_minutes || 15),
+                            default_markup_pct: String(p.default_markup_pct ?? 25),
+                            auto_disable_missing:
+                              p.auto_disable_missing !== undefined ? Boolean(p.auto_disable_missing) : true,
+                            auto_import_new: Boolean(p.auto_import_new),
                           })
                         }
                         className="rounded-lg border border-slate-700 p-1 text-slate-300 hover:bg-slate-800"
-                        title="Edit Provider"
+                        title="Edit Provider & Auto-Sync Settings"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
@@ -1011,7 +1334,7 @@ export function AdminProvidersTab() {
             })}
             {providers.length === 0 && (
               <tr>
-                <td colSpan={6} className="p-6 text-center text-slate-400">
+                <td colSpan={7} className="p-6 text-center text-slate-400">
                   No external providers connected yet. Add any standard SMM API v2 provider above.
                 </td>
               </tr>

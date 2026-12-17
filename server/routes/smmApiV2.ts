@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import { getClientIp } from '../middleware/auth.js';
 import {
   getEffectiveServiceRate,
@@ -6,10 +7,20 @@ import {
   placeOrder,
 } from '../services/orderService.js';
 import { isModuleEnabled } from '../services/settings.js';
-import { logActivity } from '../services/audit.js';
+import { logActivity, logGuard } from '../services/audit.js';
 import { parsePositiveIntId } from '../utils/validation.js';
+import { config } from '../config.js';
 
 export const smmApiV2Router = Router();
+
+const apiV2Limiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test' || config.nodeEnv === 'test',
+  message: { error: 'Too many API v2 requests. Please slow down.' },
+});
 
 function formatPackageType(pkg: string): string {
   switch (pkg) {
@@ -30,12 +41,15 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const input = { ...(req.query as Record<string, string>), ...(req.body as Record<string, string>) };
+  const input =
+    req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
   const key = String(input.key || '').trim();
   const action = String(input.action || '').trim().toLowerCase();
 
   if (!key || !action) {
-    res.status(400).json({ error: 'Incorrect request: key and action are required.' });
+    res.status(400).json({ error: 'Incorrect request: key and action are required in POST body.' });
     return;
   }
 
@@ -47,6 +61,14 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
   }>('SELECT id, balance, currency_code, status FROM users WHERE api_key = ?', [key]);
 
   if (!user) {
+    await logGuard(
+      req.db,
+      null,
+      'api_v2_invalid_key',
+      'warning',
+      `Invalid API v2 key attempted action "${action.slice(0, 32)}"`,
+      getClientIp(req)
+    );
     res.status(401).json({ error: 'Invalid API key' });
     return;
   }
@@ -236,5 +258,7 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
   res.status(400).json({ error: 'Unsupported API action.' });
 }
 
-smmApiV2Router.get('/', handleApiV2);
-smmApiV2Router.post('/', handleApiV2);
+smmApiV2Router.get('/', (_req, res) => {
+  res.status(405).json({ error: 'GET method is not allowed for API v2. Use POST with JSON or form-urlencoded body.' });
+});
+smmApiV2Router.post('/', apiV2Limiter, handleApiV2);

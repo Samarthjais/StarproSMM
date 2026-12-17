@@ -18,6 +18,9 @@ import {
   X,
   ExternalLink,
   Layers,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useApp } from '@/context/AppContext';
@@ -118,6 +121,24 @@ export function AdminDashboard() {
     supabase_configured: boolean;
     supabase_host: string | null;
     supabase_linked_users: number;
+    pg?: {
+      configured: boolean;
+      connected: boolean;
+      source: 'database_url' | 'pg_params' | 'none';
+      host: string | null;
+      port: number | null;
+      database: string | null;
+      user: string | null;
+      strictMode: boolean;
+      lastError: string | null;
+      lastCheckedAt: string | null;
+      latencyMs: number | null;
+    };
+  } | null>(null);
+  const [testingPg, setTestingPg] = useState(false);
+  const [pgTestFeedback, setPgTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
   } | null>(null);
   const [series, setSeries] = useState<Array<{ day: string; orders: number; revenue: number }>>([]);
   const [loadingOverview, setLoadingOverview] = useState(false);
@@ -150,12 +171,7 @@ export function AdminDashboard() {
       setOverviewError('');
       void apiFetch<{
         kpis: Record<string, number>;
-        database?: {
-          dialect: 'postgres' | 'sqlite';
-          supabase_configured: boolean;
-          supabase_host: string | null;
-          supabase_linked_users: number;
-        };
+        database?: NonNullable<typeof dbInfo>;
         dailySeries: typeof series;
       }>('/api/admin/reports')
         .then((res) => {
@@ -171,6 +187,44 @@ export function AdminDashboard() {
         .finally(() => setLoadingOverview(false));
     }
   }, [tab, canViewActiveTab]);
+
+  async function handleTestPooler() {
+    setTestingPg(true);
+    setPgTestFeedback(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        version: string | null;
+        diagnostics: NonNullable<NonNullable<typeof dbInfo>['pg']>;
+        restartRequired: boolean;
+      }>('/api/admin/database/test', { method: 'POST' });
+
+      setDbInfo((prev) => (prev ? { ...prev, pg: res.diagnostics } : prev));
+      if (res.ok) {
+        const ms = res.diagnostics.latencyMs !== null ? `${res.diagnostics.latencyMs}ms` : 'ok';
+        const ver = res.version ? `${res.version}, ` : '';
+        const restartNote = res.restartRequired
+          ? ' Restart the server to switch active traffic to PostgreSQL.'
+          : '';
+        setPgTestFeedback({
+          ok: true,
+          message: `Pooler verified (${ver}${ms}).${restartNote}`,
+        });
+      } else {
+        setPgTestFeedback({
+          ok: false,
+          message: res.diagnostics.lastError || 'Pooler connection test failed.',
+        });
+      }
+    } catch (err) {
+      setPgTestFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to run pooler connection test.',
+      });
+    } finally {
+      setTestingPg(false);
+    }
+  }
 
   async function handleAdminSignOut() {
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
@@ -358,35 +412,104 @@ export function AdminDashboard() {
               </div>
 
               {dbInfo && (
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 flex flex-wrap items-center justify-between gap-4 text-xs">
-                  <div className="flex items-center gap-3.5">
-                    <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 text-cyan-400 shrink-0">
-                      <Database className="h-4 w-4" />
-                    </div>
-                    <div>
-                      <div className="font-semibold text-slate-100">
-                        Database: {dbInfo.dialect === 'postgres' ? 'Supabase PostgreSQL' : 'Local SQLite (Preview Fallback)'}
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 text-cyan-400 shrink-0">
+                        <Database className="h-4 w-4" />
                       </div>
-                      <div className="text-slate-400 mt-0.5">
-                        {dbInfo.supabase_configured
-                          ? `Supabase Auth & Profile Sync active (${dbInfo.supabase_host}) · ${dbInfo.supabase_linked_users} synced accounts`
-                          : 'Set DATABASE_URL, SUPABASE_URL, and SUPABASE_PUBLISHABLE_KEY in your host environment variables for cloud Supabase sync.'}
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="font-semibold text-slate-100">
+                            Engine: {dbInfo.dialect === 'postgres' ? 'Supabase PostgreSQL' : 'Local SQLite (Preview Fallback)'}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              dbInfo.dialect === 'postgres' && dbInfo.pg?.connected
+                                ? 'text-emerald-400'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {dbInfo.dialect === 'postgres' && dbInfo.pg?.connected ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {dbInfo.dialect === 'postgres' && dbInfo.pg?.connected
+                                ? 'Pooler Connected'
+                                : dbInfo.pg?.configured
+                                  ? 'Pooler Fallback Active'
+                                  : 'Credentials Required'}
+                            </span>
+                          </span>
+                        </div>
+
+                        {dbInfo.pg && (
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+                            <span className="font-mono tabular-nums text-slate-300">
+                              {dbInfo.pg.host || '—'}:{dbInfo.pg.port ?? 5432} / {dbInfo.pg.database || 'postgres'}
+                            </span>
+                            <span className="font-mono text-slate-400">
+                              user: {dbInfo.pg.user || '—'}
+                            </span>
+                            <span>
+                              source:{' '}
+                              <span className="text-slate-300">
+                                {dbInfo.pg.source === 'database_url'
+                                  ? 'DATABASE_URL'
+                                  : dbInfo.pg.source === 'pg_params'
+                                    ? 'PG params'
+                                    : 'Default template'}
+                              </span>
+                            </span>
+                            {dbInfo.pg.latencyMs !== null && (
+                              <span className="tabular-nums text-emerald-400">
+                                latency: {dbInfo.pg.latencyMs}ms
+                              </span>
+                            )}
+                            {dbInfo.pg.strictMode && (
+                              <span className="text-cyan-300">strict mode</span>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="text-slate-400">
+                          {dbInfo.supabase_configured
+                            ? `Supabase Auth & Profile Sync active (${dbInfo.supabase_host}) · ${dbInfo.supabase_linked_users} synced accounts`
+                            : 'Set PGPASSWORD (or DATABASE_URL), SUPABASE_URL, and SUPABASE_PUBLISHABLE_KEY in environment secrets for cloud persistence.'}
+                        </div>
                       </div>
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={testingPg}
+                      onClick={() => void handleTestPooler()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${testingPg ? 'animate-spin' : ''}`} />
+                      <span>{testingPg ? 'Testing Pooler…' : 'Test Pooler Connection'}</span>
+                    </button>
                   </div>
-                  <div
-                    className={`text-xs font-medium ${
-                      dbInfo.dialect === 'postgres' || dbInfo.supabase_configured
-                        ? 'text-emerald-400'
-                        : 'text-amber-300'
-                    }`}
-                  >
-                    {dbInfo.dialect === 'postgres'
-                      ? 'Cloud Postgres Connected'
-                      : dbInfo.supabase_configured
-                        ? 'Supabase Auth Syncing'
-                        : 'Env Setup Needed'}
-                  </div>
+
+                  {(pgTestFeedback || (!dbInfo.pg?.connected && dbInfo.pg?.lastError)) && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                        pgTestFeedback
+                          ? pgTestFeedback.ok
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                            : 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                          : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                      }`}
+                    >
+                      <span>
+                        {pgTestFeedback
+                          ? pgTestFeedback.message
+                          : `${dbInfo.pg?.lastError} Set PGPASSWORD or DATABASE_URL in environment secrets.`}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 

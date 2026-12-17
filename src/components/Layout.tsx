@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
+import { toSafeAssetUrl, toSafeExternalUrl } from '@/utils/safeUrl';
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const {
@@ -114,10 +115,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </button>
             )}
             <Link to={user ? '/new-order' : '/'} className="flex items-center gap-2.5 shrink-0">
-              {site?.logo_url ? (
+              {toSafeAssetUrl(site?.logo_url) ? (
                 <img
-                  src={site.logo_url}
-                  alt={site.site_name}
+                  src={toSafeAssetUrl(site?.logo_url)}
+                  alt={site?.site_name || 'StarproSMM'}
                   className="h-9 max-w-[175px] object-contain"
                 />
               ) : (
@@ -296,13 +297,23 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 {site.contact_email}
               </a>
             )}
-            {site?.telegram_url && (
-              <a href={site.telegram_url} target="_blank" rel="noreferrer" className="hover:text-cyan-400">
+            {toSafeExternalUrl(site?.telegram_url) && (
+              <a
+                href={toSafeExternalUrl(site?.telegram_url)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-cyan-400"
+              >
                 Telegram
               </a>
             )}
-            {site?.whatsapp_url && (
-              <a href={site.whatsapp_url} target="_blank" rel="noreferrer" className="hover:text-cyan-400">
+            {toSafeExternalUrl(site?.whatsapp_url) && (
+              <a
+                href={toSafeExternalUrl(site?.whatsapp_url)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-cyan-400"
+              >
                 WhatsApp
               </a>
             )}

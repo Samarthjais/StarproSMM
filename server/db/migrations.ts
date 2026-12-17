@@ -405,6 +405,71 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 4,
+    name: 'add_payment_gateway_and_provider_autosync',
+    up: async (db) => {
+      if (db.dialect === 'postgres') {
+        await db.execRaw(`
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_sync_enabled INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS sync_interval_minutes INTEGER NOT NULL DEFAULT 15;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_disable_missing INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_import_new INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS default_markup_pct DOUBLE PRECISION NOT NULL DEFAULT 25;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_service_sync_at TEXT;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_order_sync_at TEXT;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
+
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_type TEXT NOT NULL DEFAULT 'manual';
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_session_id TEXT NOT NULL DEFAULT '';
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payload TEXT NOT NULL DEFAULT '';
+          CREATE INDEX IF NOT EXISTS idx_payments_gateway_session ON payments(gateway_session_id) WHERE gateway_session_id != '';
+        `);
+      } else {
+        const provCols = await db.query<{ name: string }>('PRAGMA table_info(providers)');
+        const provHas = new Set(provCols.map((c) => c.name));
+        if (!provHas.has('auto_sync_enabled')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN auto_sync_enabled INTEGER NOT NULL DEFAULT 1;');
+        }
+        if (!provHas.has('sync_interval_minutes')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN sync_interval_minutes INTEGER NOT NULL DEFAULT 15;');
+        }
+        if (!provHas.has('auto_disable_missing')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN auto_disable_missing INTEGER NOT NULL DEFAULT 1;');
+        }
+        if (!provHas.has('auto_import_new')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN auto_import_new INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!provHas.has('default_markup_pct')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN default_markup_pct REAL NOT NULL DEFAULT 25;');
+        }
+        if (!provHas.has('last_service_sync_at')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN last_service_sync_at TEXT;');
+        }
+        if (!provHas.has('last_order_sync_at')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN last_order_sync_at TEXT;');
+        }
+        if (!provHas.has('last_sync_error')) {
+          await db.execRaw("ALTER TABLE providers ADD COLUMN last_sync_error TEXT NOT NULL DEFAULT '';");
+        }
+
+        const payCols = await db.query<{ name: string }>('PRAGMA table_info(payments)');
+        const payHas = new Set(payCols.map((c) => c.name));
+        if (!payHas.has('gateway_type')) {
+          await db.execRaw("ALTER TABLE payments ADD COLUMN gateway_type TEXT NOT NULL DEFAULT 'manual';");
+        }
+        if (!payHas.has('gateway_session_id')) {
+          await db.execRaw("ALTER TABLE payments ADD COLUMN gateway_session_id TEXT NOT NULL DEFAULT '';");
+        }
+        if (!payHas.has('gateway_payload')) {
+          await db.execRaw("ALTER TABLE payments ADD COLUMN gateway_payload TEXT NOT NULL DEFAULT '';");
+        }
+        await db.execRaw(
+          "CREATE INDEX IF NOT EXISTS idx_payments_gateway_session ON payments(gateway_session_id) WHERE gateway_session_id != '';"
+        );
+      }
+    },
+  },
 ];
 
 export async function runMigrations(db: DbClient): Promise<void> {

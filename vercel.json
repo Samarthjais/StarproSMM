@@ -13,5 +13,11 @@
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/uploads/(.*)", "destination": "/api/index" },
     { "source": "/(.*)", "destination": "/index.html" }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/sync-providers",
+      "schedule": "*/15 * * * *"
+    }
   ]
 }

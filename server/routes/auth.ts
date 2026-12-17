@@ -290,12 +290,19 @@ authRouter.post('/reset-password/request', authLimiter, async (req, res) => {
       [user.id, tokenHash, expiresAt]
     );
 
-    const resetUrl = `${config.appUrl}/reset-password?token=${token}`;
+    const escapeHtml = (str: string) =>
+      str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const resetUrl = `${config.appUrl}/reset-password?token=${encodeURIComponent(token)}`;
     try {
       await sendMail(req.db, {
         to: user.email,
         subject: 'Password Reset Request',
-        html: `<p>Hello ${user.username},</p><p>Click the link below to reset your password (valid for 1 hour):</p><p><a href="${resetUrl}">${resetUrl}</a></p>`,
+        html: `<p>Hello ${escapeHtml(user.username)},</p><p>Click the link below to reset your password (valid for 1 hour):</p><p><a href="${escapeHtml(resetUrl)}">${escapeHtml(resetUrl)}</a></p>`,
       });
     } catch {
       // Do not leak SMTP errors externally

@@ -3,6 +3,7 @@ import { getDbClient } from './db/client.js';
 import { runMigrations } from './db/migrations.js';
 import { seedDatabase } from './db/seed.js';
 import { createApp } from './app.js';
+import { runDueProviderAutoSyncs } from './services/providerSyncService.js';
 
 async function main() {
   const db = await getDbClient();
@@ -23,6 +24,22 @@ async function main() {
 
   app.listen(config.port, '0.0.0.0', () => {
     console.log(`StarproSMM server listening on http://0.0.0.0:${config.port}`);
+
+    if (config.nodeEnv !== 'test') {
+      const initialTimer = setTimeout(() => {
+        void runDueProviderAutoSyncs(db).catch((err) => {
+          console.error('[StarproSMM] Initial provider auto-sync failed:', err);
+        });
+      }, 15_000);
+      initialTimer.unref();
+
+      const pollTimer = setInterval(() => {
+        void runDueProviderAutoSyncs(db).catch((err) => {
+          console.error('[StarproSMM] Scheduled provider auto-sync failed:', err);
+        });
+      }, config.providerSyncPollMs);
+      pollTimer.unref();
+    }
   });
 }
 

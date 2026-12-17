@@ -15,6 +15,35 @@ import {
   syncProfileUpdateToSupabase,
 } from '../services/supabaseClient.js';
 import { parsePositiveIntId } from '../utils/validation.js';
+import { config } from '../config.js';
+import {
+  createGatewayCheckout,
+  isAutomatedGatewayType,
+  sanitizeMethodForCustomer,
+  verifyGatewayReturn,
+  type PaymentMethodRow,
+} from '../services/paymentGatewayService.js';
+
+function resolveReturnBaseUrl(originHeader: string | undefined): string {
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.origin === config.appUrl ||
+        ((host === 'starprosmm.live' || host === 'www.starprosmm.live') &&
+          (parsed.protocol === 'https:' || !config.isProd)) ||
+        ((host === 'localhost' || host === '127.0.0.1') && !config.isProd) ||
+        (process.env.VERCEL_URL && parsed.origin === `https://${process.env.VERCEL_URL}`)
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Fallback to config.appUrl
+    }
+  }
+  return config.appUrl;
+}
 
 export const panelRouter = Router();
 
@@ -306,9 +335,10 @@ panelRouter.post('/orders/:id/task', async (req, res) => {
 });
 
 panelRouter.get('/funds/methods', async (req, res) => {
-  const methods = await req.db.query(
-    'SELECT id, name, slug, type, min_amount, max_amount, fee_pct, bonus_pct, instructions FROM payment_methods WHERE is_active = 1 ORDER BY sort_order ASC, id ASC'
+  const rows = await req.db.query<PaymentMethodRow>(
+    'SELECT * FROM payment_methods WHERE is_active = 1 ORDER BY sort_order ASC, id ASC'
   );
+  const methods = rows.map(sanitizeMethodForCustomer);
   const banks = await req.db.query(
     'SELECT id, bank_name, branch, account_number, iban, account_holder FROM bank_accounts WHERE is_active = 1'
   );
@@ -329,17 +359,19 @@ panelRouter.post('/funds/deposit', async (req, res) => {
     return;
   }
 
-  const method = await req.db.queryOne<{
-    id: number;
-    name: string;
-    min_amount: number;
-    max_amount: number;
-    fee_pct: number;
-    bonus_pct: number;
-  }>('SELECT * FROM payment_methods WHERE id = ? AND is_active = 1', [parsed.data.method_id]);
+  const method = await req.db.queryOne<PaymentMethodRow>(
+    'SELECT * FROM payment_methods WHERE id = ? AND is_active = 1',
+    [parsed.data.method_id]
+  );
 
   if (!method) {
     res.status(404).json({ error: 'Selected payment method is not available.' });
+    return;
+  }
+  if (isAutomatedGatewayType(method.type)) {
+    res.status(400).json({
+      error: `${method.name} uses instant online checkout. Click Pay Now instead of manual reference submission.`,
+    });
     return;
   }
   if (parsed.data.amount < Number(method.min_amount) || parsed.data.amount > Number(method.max_amount)) {
@@ -357,8 +389,8 @@ panelRouter.post('/funds/deposit', async (req, res) => {
   const ins = await req.db.execute(
     `INSERT INTO payments (
       user_id, method_id, amount, bonus_amount, fee_amount, total_credited,
-      transaction_ref, proof_note, status, ip_address
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      transaction_ref, proof_note, status, ip_address, gateway_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
     [
       req.user!.id,
       method.id,
@@ -369,6 +401,7 @@ panelRouter.post('/funds/deposit', async (req, res) => {
       parsed.data.transaction_ref,
       parsed.data.proof_note,
       getClientIp(req),
+      method.type,
     ]
   );
 
@@ -384,6 +417,89 @@ panelRouter.post('/funds/deposit', async (req, res) => {
     status: 'pending',
     totalCredited,
   });
+});
+
+const checkoutSchema = z.object({
+  method_id: z.coerce.number().int().positive(),
+  amount: z.coerce.number().positive().max(100000),
+});
+
+panelRouter.post('/funds/checkout', async (req, res) => {
+  const parsed = checkoutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid checkout amount.' });
+    return;
+  }
+
+  const method = await req.db.queryOne<PaymentMethodRow>(
+    'SELECT * FROM payment_methods WHERE id = ? AND is_active = 1',
+    [parsed.data.method_id]
+  );
+  if (!method) {
+    res.status(404).json({ error: 'Selected payment method is not available.' });
+    return;
+  }
+  if (!isAutomatedGatewayType(method.type)) {
+    res.status(400).json({ error: 'This payment method uses manual deposit verification.' });
+    return;
+  }
+  if (parsed.data.amount < Number(method.min_amount) || parsed.data.amount > Number(method.max_amount)) {
+    res.status(400).json({
+      error: `Amount must be between $${method.min_amount} and $${method.max_amount}.`,
+    });
+    return;
+  }
+
+  try {
+    const result = await createGatewayCheckout(req.db, {
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      method,
+      amountUsd: parsed.data.amount,
+      returnBaseUrl: resolveReturnBaseUrl(req.headers.origin),
+      ipAddress: getClientIp(req),
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to start payment checkout.',
+    });
+  }
+});
+
+const verifySchema = z.object({
+  payment_id: z.coerce.number().int().positive(),
+  session_id: z.string().trim().max(300).optional(),
+  paypal_order_id: z.string().trim().max(300).optional(),
+  razorpay_order_id: z.string().trim().max(300).optional(),
+  razorpay_payment_id: z.string().trim().max(300).optional(),
+  razorpay_signature: z.string().trim().max(300).optional(),
+});
+
+panelRouter.post('/funds/verify', async (req, res) => {
+  const parsed = verifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid verification payload.' });
+    return;
+  }
+
+  try {
+    const result = await verifyGatewayReturn(req.db, {
+      userId: req.user!.id,
+      paymentId: parsed.data.payment_id,
+      ipAddress: getClientIp(req),
+      sessionId: parsed.data.session_id,
+      paypalOrderId: parsed.data.paypal_order_id,
+      razorpayOrderId: parsed.data.razorpay_order_id,
+      razorpayPaymentId: parsed.data.razorpay_payment_id,
+      razorpaySignature: parsed.data.razorpay_signature,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Payment verification failed.',
+    });
+  }
 });
 
 panelRouter.get('/funds/transactions', async (req, res) => {

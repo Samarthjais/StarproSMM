@@ -44,6 +44,7 @@ export const config = {
   encryptionKey: resolveSecret('ENCRYPTION_KEY', 'starprosmm-dev-encryption-key'),
   cookieSecure: process.env.COOKIE_SECURE === 'true',
   sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168)),
+  supabaseAuthSyncEnabled: process.env.SUPABASE_AUTH_SYNC_ENABLED === 'true',
   supabaseUrl: (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, ''),
   supabasePublishableKey: (
     process.env.SUPABASE_PUBLISHABLE_KEY ||
@@ -67,4 +68,6 @@ export const config = {
       ? `${(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json`
       : '')
   ).trim(),
+  cronSecret: (process.env.CRON_SECRET || '').trim(),
+  providerSyncPollMs: Math.max(15_000, Number(process.env.PROVIDER_SYNC_POLL_MS || 60_000)),
 };

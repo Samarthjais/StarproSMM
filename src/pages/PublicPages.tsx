@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Search, ShoppingCart, Code2, Copy, Check } from 'lucide-react';
+import { Search, ShoppingCart, Code2, Copy, Check, RefreshCw } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
@@ -33,20 +33,27 @@ export function ServicesPage() {
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [selectedCat, setSelectedCat] = useState<number>(0);
   const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  useEffect(() => {
+  const loadServices = useCallback(async () => {
     const endpoint = user ? '/api/panel/services' : '/api/public/services';
     setError('');
-    void apiFetch<{ categories: CategoryItem[]; services: ServiceItem[] }>(endpoint)
-      .then((data) => {
-        setCategories(data.categories);
-        setServices(data.services);
-      })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Unable to load services.');
-      });
+    setLoading(true);
+    try {
+      const data = await apiFetch<{ categories: CategoryItem[]; services: ServiceItem[] }>(endpoint);
+      setCategories(data.categories);
+      setServices(data.services);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load services.');
+    } finally {
+      setLoading(false);
+    }
   }, [user]);
+
+  useEffect(() => {
+    void loadServices();
+  }, [loadServices]);
 
   const filtered = services.filter((s) => {
     if (selectedCat > 0 && s.category_id !== selectedCat) return false;
@@ -66,7 +73,7 @@ export function ServicesPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold">Services Catalog</h1>
-          <p className="text-xs text-slate-400">Live rates per 1,000 units with refill & speed indicators.</p>
+          <p className="text-xs text-slate-400">Live rates per 1,000 units automatically updated from connected providers.</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <div className="relative">
@@ -91,6 +98,14 @@ export function ServicesPage() {
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadServices()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+          </button>
         </div>
       </div>
 
@@ -106,8 +121,8 @@ export function ServicesPage() {
             <tr>
               <th className="p-3.5">ID</th>
               <th className="p-3.5">Service</th>
-              <th className="p-3.5">Rate / 1K</th>
-              <th className="p-3.5">Min - Max</th>
+              <th className="p-3.5 text-right">Rate / 1K</th>
+              <th className="p-3.5 text-right">Min - Max</th>
               <th className="p-3.5">Features</th>
               <th className="p-3.5 text-right">Action</th>
             </tr>
@@ -115,14 +130,16 @@ export function ServicesPage() {
           <tbody className="divide-y divide-slate-800/70">
             {filtered.map((s) => (
               <tr key={s.id} className="hover:bg-slate-800/30">
-                <td className="p-3.5 font-mono text-xs text-slate-400">#{s.id}</td>
+                <td className="p-3.5 font-mono tabular-nums text-xs text-slate-400">#{s.id}</td>
                 <td className="p-3.5">
                   <div className="font-semibold">{s.name}</div>
                   <div className="text-xs text-slate-400">{s.category_name}</div>
                   {s.description && <p className="text-xs text-slate-500 mt-1">{s.description}</p>}
                 </td>
-                <td className="p-3.5 font-semibold text-cyan-300">{formatMoney(s.rate_per_1000, 2)}</td>
-                <td className="p-3.5 text-xs text-slate-300">
+                <td className="p-3.5 text-right font-mono tabular-nums font-semibold text-cyan-300">
+                  {formatMoney(s.rate_per_1000, 2)}
+                </td>
+                <td className="p-3.5 text-right font-mono tabular-nums text-xs text-slate-300">
                   {s.min_qty.toLocaleString()} – {s.max_qty.toLocaleString()}
                 </td>
                 <td className="p-3.5">
@@ -146,14 +163,14 @@ export function ServicesPage() {
                   <button
                     type="button"
                     onClick={() => navigate(user ? `/new-order?service=${s.id}` : '/login')}
-                    className="inline-flex items-center gap-1 rounded-lg brand-btn px-3 py-1.5 text-xs font-semibold text-white"
+                    className="inline-flex items-center gap-1 rounded-lg brand-btn px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0"
                   >
                     <ShoppingCart className="h-3.5 w-3.5" /> Order
                   </button>
                 </td>
               </tr>
             ))}
-            {filtered.length === 0 && (
+            {!loading && filtered.length === 0 && (
               <tr>
                 <td colSpan={6} className="p-8 text-center text-slate-400">
                   No matching services found.
@@ -318,7 +335,7 @@ export function ApiDocsPage() {
           </div>
           <div>
             <div className="text-slate-400 text-xs">HTTP Method / Format</div>
-            <div className="font-mono mt-1">POST or GET • application/json</div>
+            <div className="font-mono mt-1">POST only • application/json or form-urlencoded</div>
           </div>
         </div>
         {user && (

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import type { CurrencyItem, PublicSiteConfig, SafeUser } from '@shared/types';
 import { apiFetch, setCsrfToken } from '@/lib/api';
+import { toSafeAssetUrl } from '@/utils/safeUrl';
 
 interface ModuleItem {
   key: string;
@@ -84,8 +85,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       document.documentElement.style.setProperty('--brand-accent', boot.site.accent_color || '#06b6d4');
       document.title = boot.site.site_title || boot.site.site_name || 'StarproSMM';
       const fav = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-      if (fav && boot.site.favicon_url) {
-        fav.href = boot.site.favicon_url;
+      const safeFavicon = toSafeAssetUrl(boot.site.favicon_url);
+      if (fav && safeFavicon) {
+        fav.href = safeFavicon;
       }
     } catch (err) {
       setBootError(

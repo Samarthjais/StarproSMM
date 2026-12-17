@@ -1,21 +1,70 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Check, KeyRound } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { Copy, Check, KeyRound, CreditCard, ShieldCheck, Loader2 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
 
+interface CustomerPaymentMethod {
+  id: number;
+  name: string;
+  slug: string;
+  type: 'manual_bank' | 'stripe' | 'coinbase' | 'paypal' | 'payeer' | 'razorpay' | 'custom';
+  min_amount: number;
+  max_amount: number;
+  fee_pct: number;
+  bonus_pct: number;
+  instructions: string;
+  is_automated: boolean;
+  is_configured: boolean;
+  public_config?: {
+    mode?: 'live' | 'sandbox';
+    currency?: 'USD' | 'INR';
+    key_id?: string;
+    upi_id?: string;
+    upi_name?: string;
+    wallet_address?: string;
+    wallet_network?: string;
+  };
+}
+
+function loadRazorpayCheckoutScript(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  if ((window as unknown as { Razorpay?: unknown }).Razorpay) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const existing = document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(true));
+      existing.addEventListener('error', () => resolve(false));
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+    document.body.appendChild(script);
+  });
+}
+
 export function AddFundsPage() {
-  const { formatMoney } = useApp();
-  const [methods, setMethods] = useState<Array<Record<string, unknown>>>([]);
+  const { user, formatMoney, refreshAll } = useApp();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [methods, setMethods] = useState<CustomerPaymentMethod[]>([]);
   const [banks, setBanks] = useState<Array<Record<string, unknown>>>([]);
   const [methodId, setMethodId] = useState<number>(0);
   const [amount, setAmount] = useState('25');
   const [ref, setRef] = useState('');
   const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [verifyingReturn, setVerifyingReturn] = useState(false);
+  const [copiedKey, setCopiedKey] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
-    void apiFetch<{ methods: typeof methods; banks: typeof banks }>('/api/panel/funds/methods')
+    void apiFetch<{ methods: CustomerPaymentMethod[]; banks: typeof banks }>('/api/panel/funds/methods')
       .then((res) => {
         setMethods(res.methods);
         setBanks(res.banks);
@@ -29,39 +78,187 @@ export function AddFundsPage() {
       });
   }, []);
 
+  useEffect(() => {
+    const paymentId = Number(searchParams.get('payment_id') || 0);
+    const statusParam = searchParams.get('status');
+    const sessionId = searchParams.get('session_id') || undefined;
+    const paypalToken = searchParams.get('token') || undefined;
+
+    if (!paymentId || !statusParam) return;
+
+    if (statusParam === 'cancelled') {
+      setMsg({ ok: false, text: `Checkout #${paymentId} was cancelled before completion.` });
+      setSearchParams({}, { replace: true });
+      return;
+    }
+
+    if (statusParam === 'success') {
+      setVerifyingReturn(true);
+      void apiFetch<{ status: string; message: string }>('/api/panel/funds/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          payment_id: paymentId,
+          session_id: sessionId,
+          paypal_order_id: paypalToken,
+        }),
+      })
+        .then(async (res) => {
+          setMsg({ ok: res.status === 'completed', text: res.message });
+          if (res.status === 'completed') {
+            await refreshAll();
+          }
+        })
+        .catch((err) => {
+          setMsg({
+            ok: false,
+            text: err instanceof Error ? err.message : 'Unable to verify payment status.',
+          });
+        })
+        .finally(() => {
+          setVerifyingReturn(false);
+          setSearchParams({}, { replace: true });
+        });
+    }
+  }, [searchParams, setSearchParams, refreshAll]);
+
   const selected = methods.find((m) => Number(m.id) === methodId);
+  const numericAmount = Math.max(0, Number(amount || 0));
+  const feeAmount = selected ? (numericAmount * Number(selected.fee_pct || 0)) / 100 : 0;
+  const bonusAmount = selected ? (numericAmount * Number(selected.bonus_pct || 0)) / 100 : 0;
+  const netCredit = Math.max(0, numericAmount + bonusAmount - feeAmount);
+
+  function copyValue(key: string, val: string) {
+    void navigator.clipboard?.writeText(val);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(''), 1500);
+  }
 
   async function submitDeposit(e: React.FormEvent) {
     e.preventDefault();
+    if (!selected) return;
     setMsg(null);
+    setSubmitting(true);
+
     try {
-      const res = await apiFetch<{ paymentId: number; totalCredited: number }>(
-        '/api/panel/funds/deposit',
-        {
+      if (selected.is_automated) {
+        const res = await apiFetch<{
+          action: 'redirect' | 'razorpay_modal';
+          paymentId: number;
+          totalCredited: number;
+          checkoutUrl?: string;
+          keyId?: string;
+          orderId?: string;
+          amountSubunits?: number;
+          currency?: string;
+          methodName?: string;
+        }>('/api/panel/funds/checkout', {
           method: 'POST',
           body: JSON.stringify({
             method_id: methodId,
             amount: Number(amount),
-            transaction_ref: ref,
-            proof_note: note,
           }),
+        });
+
+        if (res.action === 'redirect' && res.checkoutUrl) {
+          window.location.assign(res.checkoutUrl);
+          return;
         }
-      );
-      setMsg({
-        ok: true,
-        text: `Deposit request #${res.paymentId} submitted (${formatMoney(res.totalCredited)} upon approval).`,
-      });
-      setRef('');
-      setNote('');
+
+        if (res.action === 'razorpay_modal') {
+          const loaded = await loadRazorpayCheckoutScript();
+          const RazorpayCtor = (
+            window as unknown as {
+              Razorpay?: new (opts: Record<string, unknown>) => { open: () => void };
+            }
+          ).Razorpay;
+          if (!loaded || !RazorpayCtor) {
+            throw new Error('Unable to load Razorpay Checkout script. Please check your browser connection.');
+          }
+          const rzp = new RazorpayCtor({
+            key: res.keyId,
+            amount: res.amountSubunits,
+            currency: res.currency || 'USD',
+            name: 'StarproSMM',
+            description: `Wallet Deposit #${res.paymentId}`,
+            order_id: res.orderId,
+            prefill: {
+              email: user?.email || '',
+              name: user?.username || '',
+            },
+            handler: async (rzpResp: {
+              razorpay_order_id: string;
+              razorpay_payment_id: string;
+              razorpay_signature: string;
+            }) => {
+              setVerifyingReturn(true);
+              try {
+                const verifyRes = await apiFetch<{ status: string; message: string }>(
+                  '/api/panel/funds/verify',
+                  {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      payment_id: res.paymentId,
+                      razorpay_order_id: rzpResp.razorpay_order_id,
+                      razorpay_payment_id: rzpResp.razorpay_payment_id,
+                      razorpay_signature: rzpResp.razorpay_signature,
+                    }),
+                  }
+                );
+                setMsg({ ok: verifyRes.status === 'completed', text: verifyRes.message });
+                if (verifyRes.status === 'completed') {
+                  await refreshAll();
+                }
+              } catch (verifyErr) {
+                setMsg({
+                  ok: false,
+                  text: verifyErr instanceof Error ? verifyErr.message : 'Razorpay verification failed.',
+                });
+              } finally {
+                setVerifyingReturn(false);
+              }
+            },
+          });
+          rzp.open();
+          return;
+        }
+      } else {
+        const res = await apiFetch<{ paymentId: number; totalCredited: number }>(
+          '/api/panel/funds/deposit',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              method_id: methodId,
+              amount: Number(amount),
+              transaction_ref: ref,
+              proof_note: note,
+            }),
+          }
+        );
+        setMsg({
+          ok: true,
+          text: `Deposit request #${res.paymentId} submitted (${formatMoney(res.totalCredited)} upon admin approval).`,
+        });
+        setRef('');
+        setNote('');
+      }
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Submission failed.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Payment initiation failed.' });
+    } finally {
+      setSubmitting(false);
     }
   }
 
   return (
     <div className="grid lg:grid-cols-12 gap-6">
       <div className="lg:col-span-7 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
-        <h1 className="text-2xl font-bold">Add Funds</h1>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-2xl font-bold">Add Funds</h1>
+          {verifyingReturn && (
+            <span className="inline-flex items-center gap-1.5 text-xs text-cyan-300">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Confirming payment...
+            </span>
+          )}
+        </div>
         {msg && (
           <div
             className={`rounded-xl border p-3 text-xs ${
@@ -82,52 +279,143 @@ export function AddFundsPage() {
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
             >
               {methods.map((m) => (
-                <option key={String(m.id)} value={Number(m.id)}>
-                  {String(m.name)} (Min ${Number(m.min_amount)}
-                  {Number(m.bonus_pct) > 0 ? ` • +${Number(m.bonus_pct)}% Bonus` : ''})
+                <option key={m.id} value={m.id}>
+                  {m.name} (Min ${m.min_amount}
+                  {m.bonus_pct > 0 ? ` • +${m.bonus_pct}% Bonus` : ''}
+                  {m.fee_pct > 0 ? ` • ${m.fee_pct}% Fee` : ''})
                 </option>
               ))}
             </select>
           </div>
+
           {selected && (
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs text-slate-300">
-              {String(selected.instructions)}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs text-slate-300 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-cyan-300">
+                  {selected.is_automated ? (
+                    <>
+                      <CreditCard className="h-3.5 w-3.5" /> Instant Automated Checkout
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5" /> Manual Verification Deposit
+                    </>
+                  )}
+                </span>
+                <span className="font-mono tabular-nums text-slate-400">
+                  Limit: ${selected.min_amount} – ${selected.max_amount}
+                </span>
+              </div>
+              {selected.instructions && <p className="text-slate-300">{selected.instructions}</p>}
+              {selected.is_automated && !selected.is_configured && (
+                <p className="text-amber-300">
+                  This gateway is enabled but still awaiting API credentials in Admin -&gt; Payments.
+                </p>
+              )}
+              {selected.public_config?.upi_id && (
+                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
+                  <div>
+                    <div className="text-slate-400 text-[11px]">
+                      UPI ID {selected.public_config.upi_name ? `(${selected.public_config.upi_name})` : ''}
+                    </div>
+                    <div className="font-mono text-cyan-300">{selected.public_config.upi_id}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyValue('upi', selected.public_config?.upi_id || '')}
+                    className="inline-flex items-center gap-1 text-slate-300 hover:text-cyan-300"
+                  >
+                    {copiedKey === 'upi' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              )}
+              {selected.public_config?.wallet_address && (
+                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
+                  <div className="min-w-0 pr-2">
+                    <div className="text-slate-400 text-[11px]">
+                      Crypto Address {selected.public_config.wallet_network ? `• ${selected.public_config.wallet_network}` : ''}
+                    </div>
+                    <div className="font-mono text-cyan-300 truncate">{selected.public_config.wallet_address}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyValue('wallet', selected.public_config?.wallet_address || '')}
+                    className="inline-flex items-center gap-1 text-slate-300 hover:text-cyan-300 shrink-0"
+                  >
+                    {copiedKey === 'wallet' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              )}
             </div>
           )}
+
           <div>
             <label className="block text-xs text-slate-300 mb-1.5">Amount (USD)</label>
             <input
               type="number"
               step="0.01"
+              min={selected?.min_amount ?? 1}
+              max={selected?.max_amount ?? 100000}
               required
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm font-mono tabular-nums"
             />
           </div>
-          <div>
-            <label className="block text-xs text-slate-300 mb-1.5">Transaction Reference / ID</label>
-            <input
-              type="text"
-              required
-              value={ref}
-              onChange={(e) => setRef(e.target.value)}
-              placeholder="TXN-123456"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-300 mb-1.5">Notes (optional)</label>
-            <input
-              type="text"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Sender name or timestamp"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
-            />
-          </div>
-          <button type="submit" className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white">
-            Submit Deposit Request
+
+          {selected && (
+            <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+              <div>
+                <div className="text-slate-400">Gateway Fee</div>
+                <div className="font-mono tabular-nums text-slate-200">-{formatMoney(feeAmount)}</div>
+              </div>
+              <div>
+                <div className="text-slate-400">Bonus</div>
+                <div className="font-mono tabular-nums text-emerald-300">+{formatMoney(bonusAmount)}</div>
+              </div>
+              <div className="text-right">
+                <div className="text-slate-400">Wallet Credit</div>
+                <div className="font-mono tabular-nums font-bold text-cyan-300">{formatMoney(netCredit)}</div>
+              </div>
+            </div>
+          )}
+
+          {!selected?.is_automated && (
+            <>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1.5">Transaction Reference / ID</label>
+                <input
+                  type="text"
+                  required
+                  value={ref}
+                  onChange={(e) => setRef(e.target.value)}
+                  placeholder="TXN-123456"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1.5">Notes (optional)</label>
+                <input
+                  type="text"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Sender name or timestamp"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm"
+                />
+              </div>
+            </>
+          )}
+
+          <button
+            type="submit"
+            disabled={submitting || !selected || (selected.is_automated && !selected.is_configured)}
+            className="w-full rounded-xl brand-btn py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+          >
+            {submitting
+              ? 'Processing...'
+              : selected?.is_automated
+              ? `Pay ${formatMoney(numericAmount)} with ${selected.name}`
+              : 'Submit Deposit Request'}
           </button>
         </form>
       </div>
@@ -139,10 +427,22 @@ export function AddFundsPage() {
             <div key={String(b.id)} className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 text-xs space-y-1">
               <div className="font-semibold text-cyan-300">{String(b.bank_name)}</div>
               <div>Holder: {String(b.account_holder)}</div>
-              <div>Account: {String(b.account_number)}</div>
-              {Boolean(b.iban) && <div>IBAN: {String(b.iban)}</div>}
+              <div className="flex items-center justify-between">
+                <span>Account: <span className="font-mono">{String(b.account_number)}</span></span>
+                <button
+                  type="button"
+                  onClick={() => copyValue(`bank-${b.id}`, String(b.account_number))}
+                  className="text-slate-400 hover:text-cyan-300"
+                >
+                  {copiedKey === `bank-${b.id}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              {Boolean(b.iban) && <div>IBAN: <span className="font-mono">{String(b.iban)}</span></div>}
             </div>
           ))}
+          {banks.length === 0 && (
+            <div className="text-xs text-slate-400">No bank accounts listed. Use online gateways or contact support.</div>
+          )}
         </div>
       </div>
     </div>

@@ -15,6 +15,7 @@ declare global {
       db: DbClient;
       user?: SafeUser;
       sessionId?: string;
+      rawBody?: Buffer;
     }
   }
 }
@@ -22,11 +23,8 @@ declare global {
 export type AuthedRequest = Request;
 
 export function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown';
+  const raw = req.ip || req.socket.remoteAddress || 'unknown';
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
 }
 
 export function attachDbAndSession(db: DbClient) {
@@ -67,7 +65,12 @@ export function csrfProtection(req: Request, res: Response, next: NextFunction):
     next();
     return;
   }
-  if (req.path === '/api/v2' || req.originalUrl.startsWith('/api/v2')) {
+  if (
+    req.path === '/api/v2' ||
+    req.originalUrl.startsWith('/api/v2') ||
+    req.originalUrl.startsWith('/api/webhooks/') ||
+    req.originalUrl.startsWith('/api/cron/')
+  ) {
     next();
     return;
   }

@@ -2,16 +2,17 @@
 
 ## 1. Free Deployment on Vercel + Neon/Supabase PostgreSQL
 1. Push `starpro-smm` to a GitHub repository.
-2. Create a free PostgreSQL database at [neon.tech](https://neon.tech) or [supabase.com](https://supabase.com) and copy its connection string (`DATABASE_URL`).
+2. Create a free PostgreSQL database at [neon.tech](https://neon.tech) or [supabase.com](https://supabase.com) and copy its connection string (`DATABASE_URL`) or Session Pooler parameters (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`).
 3. Import the GitHub repo at [vercel.com](https://vercel.com) (`vercel.json` builds the frontend with `npm run build:web` and routes `/api/*` and `/uploads/*` to `api/index.ts` automatically).
 4. Recommended Environment Variables in Vercel Project Settings:
-   - `DATABASE_URL=<your-neon-or-supabase-postgres-url>` (persistent production database; without it, Vercel boots with ephemeral `/tmp` SQLite for previews)
+   - `DATABASE_URL=<your-neon-or-supabase-postgres-url>` OR set `PGHOST=aws-1-ap-south-1.pooler.supabase.com`, `PGPORT=5432`, `PGDATABASE=postgres`, `PGUSER=postgres.rtozjlngticxogxaqfbe`, and `PGPASSWORD=<your-db-password>` (without it, Vercel boots with ephemeral `/tmp` SQLite for previews)
+   - `DB_STRICT_POSTGRES=true` (optional: fail startup immediately if PostgreSQL is unreachable)
    - `SESSION_SECRET=<64-char-random-hex>` (recommended for persistent sessions across cold starts; safe runtime fallback is used if unset)
    - `ENCRYPTION_KEY=<64-char-random-hex>` (recommended for persistent encryption of provider keys & SMTP passwords; safe runtime fallback is used if unset)
    - `COOKIE_SECURE=true` (auto-detected over HTTPS as well)
    - `APP_URL=https://<your-project>.vercel.app`
    - `CORS_ORIGIN=https://<your-project>.vercel.app`
-5. Deploy and open `https://<your-project>.vercel.app/setup-admin` once to create your Super Admin.
+5. Deploy and open `https://<your-project>.vercel.app/admin/install` once with your `ADMIN_SETUP_TOKEN` to create your Super Admin.
 
 ## 2. Environment Variables (`.env`)
 Copy `.env.example` to `.env` before running locally or deploying. Generate strong cryptographic secrets:

@@ -69,7 +69,7 @@ function getEffectiveJwksUrl(): string {
 }
 
 export function isSupabaseConfigured(): boolean {
-  if (process.env.NODE_ENV === 'test') return false;
+  if (process.env.NODE_ENV === 'test' || !config.supabaseAuthSyncEnabled) return false;
   return (
     isValidSupabaseUrl(config.supabaseUrl) &&
     Boolean(config.supabasePublishableKey || getEffectiveSecretKey())
