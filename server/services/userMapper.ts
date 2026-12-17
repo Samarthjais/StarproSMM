@@ -25,13 +25,21 @@ export interface DbUserRow {
   created_at: string;
 }
 
-export function toSafeUser(row: DbUserRow): SafeUser {
+export function toSafeUser(
+  row: DbUserRow,
+  keyMeta?: { prefix?: string; status?: 'active' | 'revoked' | 'none' }
+): SafeUser {
   let permissions: Record<string, boolean> = {};
   try {
     permissions = JSON.parse(row.permissions_json || '{}');
   } catch {
     permissions = {};
   }
+  const raw = String(row.api_key || '');
+  const inferredStatus: 'active' | 'revoked' | 'none' =
+    keyMeta?.status ||
+    (raw.startsWith('revoked:') ? 'revoked' : raw ? 'active' : 'none');
+
   return {
     id: row.id,
     username: row.username,
@@ -45,7 +53,9 @@ export function toSafeUser(row: DbUserRow): SafeUser {
     balance: Number(row.balance),
     spent: Number(row.spent),
     debit_limit: Number(row.debit_limit),
-    api_key: row.api_key,
+    api_key: '',
+    api_key_prefix: keyMeta?.prefix,
+    api_key_status: inferredStatus,
     currency_code: row.currency_code,
     referral_code: row.referral_code,
     email_verified: row.email_verified,

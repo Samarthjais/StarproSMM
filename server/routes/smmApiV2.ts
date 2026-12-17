@@ -2,13 +2,22 @@ import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { getClientIp } from '../middleware/auth.js';
 import {
+  checkOrderRefillStatus,
   getEffectiveServiceRate,
   OrderValidationError,
   placeOrder,
+  submitOrderTaskRequest,
 } from '../services/orderService.js';
+import {
+  authenticateApiKey,
+  checkDbRateLimit,
+  logApiRequest,
+} from '../services/apiKeyService.js';
 import { isModuleEnabled } from '../services/settings.js';
-import { logActivity, logGuard } from '../services/audit.js';
+import { logGuard } from '../services/audit.js';
 import { parsePositiveIntId } from '../utils/validation.js';
+import { sha256 } from '../utils/crypto.js';
+import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
 import { config } from '../config.js';
 
 export const smmApiV2Router = Router();
@@ -36,6 +45,9 @@ function formatPackageType(pkg: string): string {
 }
 
 async function handleApiV2(req: Request, res: Response): Promise<void> {
+  const startedAt = Date.now();
+  const ip = getClientIp(req);
+
   if (!(await isModuleEnabled(req.db, 'api_v2'))) {
     res.status(403).json({ error: 'API v2 is disabled.' });
     return;
@@ -53,38 +65,103 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const user = await req.db.queryOne<{
-    id: number;
-    balance: number;
-    currency_code: string;
-    status: string;
-  }>('SELECT id, balance, currency_code, status FROM users WHERE api_key = ?', [key]);
-
-  if (!user) {
+  const auth = await authenticateApiKey(req.db, key);
+  if (!auth) {
     await logGuard(
       req.db,
       null,
       'api_v2_invalid_key',
       'warning',
       `Invalid API v2 key attempted action "${action.slice(0, 32)}"`,
-      getClientIp(req)
+      ip
     );
+    await logApiRequest(req.db, {
+      userId: null,
+      apiKeyId: null,
+      action,
+      httpStatus: 401,
+      ipAddress: ip,
+      durationMs: Date.now() - startedAt,
+      outcome: 'error',
+      errorMessage: 'Invalid API key',
+    });
     res.status(401).json({ error: 'Invalid API key' });
     return;
   }
-  if (user.status !== 'active') {
+
+  if (auth.status !== 'active') {
+    await logApiRequest(req.db, {
+      userId: auth.userId,
+      apiKeyId: auth.apiKeyId,
+      action,
+      httpStatus: 403,
+      ipAddress: ip,
+      durationMs: Date.now() - startedAt,
+      outcome: 'error',
+      errorMessage: 'Account suspended',
+    });
     res.status(403).json({ error: 'Account suspended' });
     return;
   }
 
+  const maxPerMin =
+    req.headers['x-test-rate-limit'] && (process.env.NODE_ENV === 'test' || config.nodeEnv === 'test')
+      ? Math.max(1, Math.min(20, Number(req.headers['x-test-rate-limit']) || 5))
+      : 120;
+  const bucketKey = `apikey:${auth.apiKeyId ?? auth.userId}`;
+  const rate = await checkDbRateLimit(req.db, bucketKey, maxPerMin, 60);
+  res.setHeader('X-RateLimit-Limit', String(maxPerMin));
+  res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    await logApiRequest(req.db, {
+      userId: auth.userId,
+      apiKeyId: auth.apiKeyId,
+      action,
+      httpStatus: 429,
+      ipAddress: ip,
+      durationMs: Date.now() - startedAt,
+      outcome: 'rate_limited',
+      errorMessage: 'Rate limit exceeded',
+    });
+    res.status(429).json({ error: 'Rate limit exceeded. Please retry later.' });
+    return;
+  }
+
+  const sendJson = async (
+    statusCode: number,
+    payload: unknown,
+    outcome: 'ok' | 'error' | 'replayed' = statusCode >= 400 ? 'error' : 'ok',
+    errorMessage = ''
+  ) => {
+    await logApiRequest(req.db, {
+      userId: auth.userId,
+      apiKeyId: auth.apiKeyId,
+      action,
+      httpStatus: statusCode,
+      ipAddress: ip,
+      durationMs: Date.now() - startedAt,
+      outcome,
+      errorMessage:
+        errorMessage ||
+        (typeof payload === 'object' && payload !== null && 'error' in payload
+          ? String((payload as { error: unknown }).error)
+          : ''),
+    });
+    res.status(statusCode).json(payload);
+  };
+
   if (action === 'balance') {
-    res.json({ balance: Number(user.balance).toFixed(4), currency: user.currency_code || 'USD' });
+    await sendJson(200, {
+      balance: Number(auth.balance).toFixed(4),
+      currency: auth.currency_code || 'USD',
+    });
     return;
   }
 
   if (action === 'services') {
     const rows = await req.db.query<Record<string, unknown>>(
-      `SELECT s.id, s.name, s.package_type, s.rate_per_1000, s.min_qty, s.max_qty,
+      `SELECT s.id, s.name, s.description, s.package_type, s.rate_per_1000, s.min_qty, s.max_qty,
               s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled, c.name as category_name
        FROM services s
        JOIN categories c ON c.id = s.category_id
@@ -99,56 +176,146 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
         type: formatPackageType(String(s.package_type)),
         category: String(s.category_name),
         rate: (
-          await getEffectiveServiceRate(req.db, user.id, Number(s.id), Number(s.rate_per_1000))
+          await getEffectiveServiceRate(req.db, auth.userId, Number(s.id), Number(s.rate_per_1000))
         ).toFixed(4),
         min: String(s.min_qty),
         max: String(s.max_qty),
+        description: String(s.description || ''),
         dripfeed: Boolean(s.dripfeed_enabled),
         refill: Boolean(s.refill_enabled),
         cancel: Boolean(s.cancel_enabled),
       }))
     );
-    res.json(payload);
+    await sendJson(200, payload);
     return;
   }
 
   if (action === 'add') {
+    const headerIdem = req.headers['idempotency-key'];
+    const rawIdem =
+      typeof headerIdem === 'string'
+        ? headerIdem
+        : Array.isArray(headerIdem)
+          ? headerIdem[0] || ''
+          : String(input.idempotency_key || '');
+    const idempotencyKey = rawIdem.trim().slice(0, 120);
+
+    const canonicalPayload = {
+      service: input.service ?? null,
+      link: String(input.link || ''),
+      quantity: input.quantity ?? null,
+      comments: input.comments ?? null,
+      runs: input.runs ?? null,
+      interval: input.interval ?? null,
+      username: input.username ?? null,
+      posts: input.posts ?? null,
+      min: input.min ?? null,
+      max: input.max ?? null,
+      delay: input.delay ?? null,
+      expiry: input.expiry ?? null,
+    };
+    const requestHash = sha256(JSON.stringify(canonicalPayload));
+
+    if (idempotencyKey) {
+      const existingIdem = await req.db.queryOne<{
+        id: number;
+        request_hash: string;
+        status_code: number;
+        response_json: string;
+        expires_at: string;
+      }>(
+        'SELECT id, request_hash, status_code, response_json, expires_at FROM api_idempotency_keys WHERE user_id = ? AND idempotency_key = ?',
+        [auth.userId, idempotencyKey]
+      );
+      if (existingIdem) {
+        if (existingIdem.expires_at > nowSqlStr()) {
+          if (existingIdem.request_hash !== requestHash) {
+            await sendJson(409, {
+              error: 'Idempotency key reuse with different order parameters.',
+            });
+            return;
+          }
+          let cachedPayload: unknown = {};
+          try {
+            cachedPayload = JSON.parse(existingIdem.response_json);
+          } catch {
+            cachedPayload = { error: 'Cached response unavailable' };
+          }
+          await sendJson(existingIdem.status_code, cachedPayload, 'replayed');
+          return;
+        }
+        await req.db.execute('DELETE FROM api_idempotency_keys WHERE id = ?', [existingIdem.id]);
+      }
+    }
+
     try {
       const result = await placeOrder(req.db, {
-        userId: user.id,
+        userId: auth.userId,
         serviceId: Number(input.service),
         link: String(input.link || ''),
-        quantity: input.quantity ? Number(input.quantity) : undefined,
-        comments: input.comments ? String(input.comments) : undefined,
+        quantity: input.quantity !== undefined ? Number(input.quantity) : undefined,
+        comments: input.comments !== undefined ? String(input.comments) : undefined,
         isDripfeed: Boolean(input.runs && input.interval),
-        runs: input.runs ? Number(input.runs) : undefined,
-        interval: input.interval ? Number(input.interval) : undefined,
-        subUsername: input.username ? String(input.username) : undefined,
-        subPosts: input.posts ? Number(input.posts) : undefined,
-        subMin: input.min ? Number(input.min) : undefined,
-        subMax: input.max ? Number(input.max) : undefined,
-        subDelay: input.delay ? Number(input.delay) : undefined,
-        subExpiry: input.expiry ? String(input.expiry) : undefined,
-        ipAddress: getClientIp(req),
+        runs: input.runs !== undefined ? Number(input.runs) : undefined,
+        interval: input.interval !== undefined ? Number(input.interval) : undefined,
+        subUsername: input.username !== undefined ? String(input.username) : undefined,
+        subPosts: input.posts !== undefined ? Number(input.posts) : undefined,
+        subMin: input.min !== undefined ? Number(input.min) : undefined,
+        subMax: input.max !== undefined ? Number(input.max) : undefined,
+        subDelay: input.delay !== undefined ? Number(input.delay) : undefined,
+        subExpiry: input.expiry !== undefined ? String(input.expiry) : undefined,
+        ipAddress: ip,
       });
-      res.json({ order: result.orderId });
+
+      const statusCode = result.dispatchState === 'failed_refunded' ? 400 : 200;
+      const bodyPayload =
+        result.dispatchState === 'failed_refunded'
+          ? {
+              error: 'Provider rejected the order; wallet balance has been refunded.',
+              order: result.orderId,
+            }
+          : { order: result.orderId };
+
+      if (idempotencyKey) {
+        await req.db.execute(
+          `INSERT INTO api_idempotency_keys (
+            user_id, idempotency_key, request_hash, order_id, status_code, response_json, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (user_id, idempotency_key) DO NOTHING`,
+          [
+            auth.userId,
+            idempotencyKey,
+            requestHash,
+            result.orderId,
+            statusCode,
+            JSON.stringify(bodyPayload),
+            offsetDaysSqlStr(1),
+          ]
+        );
+      }
+
+      await sendJson(statusCode, bodyPayload);
     } catch (err) {
       if (err instanceof OrderValidationError) {
-        res.status(err.statusCode).json({ error: err.message });
+        await sendJson(err.statusCode, { error: err.message });
         return;
       }
-      res.status(500).json({ error: 'Unable to create order.' });
+      await sendJson(500, { error: 'Unable to create order.' });
     }
     return;
   }
 
   if (action === 'status') {
-    if (input.orders) {
+    if (input.orders !== undefined && input.orders !== null && String(input.orders).trim() !== '') {
       const ids = String(input.orders)
         .split(',')
         .map((id) => Number(id.trim()))
         .filter((n) => Number.isInteger(n) && n > 0)
         .slice(0, 100);
+      if (ids.length === 0) {
+        await sendJson(400, { error: 'Incorrect order ID' });
+        return;
+      }
       const out: Record<string, unknown> = {};
       for (const id of ids) {
         const row = await req.db.queryOne<{
@@ -159,7 +326,7 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
           remains: number;
         }>('SELECT id, charge, start_count, status, remains FROM orders WHERE id = ? AND user_id = ?', [
           id,
-          user.id,
+          auth.userId,
         ]);
         out[String(id)] = row
           ? {
@@ -167,17 +334,17 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
               start_count: String(row.start_count),
               status: row.status,
               remains: String(row.remains),
-              currency: user.currency_code || 'USD',
+              currency: auth.currency_code || 'USD',
             }
           : { error: 'Incorrect order ID' };
       }
-      res.json(out);
+      await sendJson(200, out);
       return;
     }
 
     const orderId = parsePositiveIntId(input.order);
     if (!orderId) {
-      res.status(400).json({ error: 'Incorrect order ID' });
+      await sendJson(400, { error: 'Incorrect order ID' });
       return;
     }
     const row = await req.db.queryOne<{
@@ -188,77 +355,98 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
       remains: number;
     }>('SELECT id, charge, start_count, status, remains FROM orders WHERE id = ? AND user_id = ?', [
       orderId,
-      user.id,
+      auth.userId,
     ]);
 
     if (!row) {
-      res.status(404).json({ error: 'Incorrect order ID' });
+      await sendJson(404, { error: 'Incorrect order ID' });
       return;
     }
-    res.json({
+    await sendJson(200, {
       charge: Number(row.charge).toFixed(4),
       start_count: String(row.start_count),
       status: row.status,
       remains: String(row.remains),
-      currency: user.currency_code || 'USD',
+      currency: auth.currency_code || 'USD',
     });
+    return;
+  }
+
+  if (action === 'refill_status') {
+    if (input.refills !== undefined && input.refills !== null && String(input.refills).trim() !== '') {
+      const ids = String(input.refills)
+        .split(',')
+        .map((id) => Number(id.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .slice(0, 100);
+      if (ids.length === 0) {
+        await sendJson(400, { error: 'Incorrect refill ID' });
+        return;
+      }
+      const results: Array<{ refill: number; status?: string; error?: string }> = [];
+      for (const id of ids) {
+        try {
+          const st = await checkOrderRefillStatus(req.db, auth.userId, id);
+          results.push({ refill: id, status: st.status });
+        } catch (err) {
+          results.push({
+            refill: id,
+            error: err instanceof Error ? err.message : 'Incorrect refill ID',
+          });
+        }
+      }
+      await sendJson(200, results);
+      return;
+    }
+
+    const refillId = parsePositiveIntId(input.refill);
+    if (!refillId) {
+      await sendJson(400, { error: 'Incorrect refill ID' });
+      return;
+    }
+    try {
+      const st = await checkOrderRefillStatus(req.db, auth.userId, refillId);
+      await sendJson(200, { status: st.status });
+    } catch (err) {
+      if (err instanceof OrderValidationError) {
+        await sendJson(err.statusCode, { error: err.message });
+        return;
+      }
+      await sendJson(500, { error: 'Unable to check refill status.' });
+    }
     return;
   }
 
   if (action === 'refill' || action === 'cancel') {
     const orderId = parsePositiveIntId(input.order);
     if (!orderId) {
-      res.status(400).json({ error: 'Incorrect order ID' });
+      await sendJson(400, { error: 'Incorrect order ID' });
       return;
     }
-    const order = await req.db.queryOne<{
-      id: number;
-      status: string;
-      refill_enabled: number;
-      cancel_enabled: number;
-    }>(
-      `SELECT o.id, o.status, s.refill_enabled, s.cancel_enabled
-       FROM orders o
-       JOIN services s ON s.id = o.service_id
-       WHERE o.id = ? AND o.user_id = ?`,
-      [orderId, user.id]
-    );
-    if (!order) {
-      res.status(404).json({ error: 'Incorrect order ID' });
-      return;
+    try {
+      const task = await submitOrderTaskRequest(req.db, {
+        userId: auth.userId,
+        orderId,
+        taskType: action,
+        ipAddress: ip,
+      });
+      await sendJson(200, { [action]: task.taskId });
+    } catch (err) {
+      if (err instanceof OrderValidationError) {
+        await sendJson(err.statusCode, { error: err.message });
+        return;
+      }
+      await sendJson(500, { error: `Unable to submit ${action} request.` });
     }
-    if (action === 'refill' && (!order.refill_enabled || order.status !== 'completed')) {
-      res.status(400).json({ error: 'Refill is only available on completed refill-enabled orders.' });
-      return;
-    }
-    if (
-      action === 'cancel' &&
-      (!order.cancel_enabled || !['pending', 'processing', 'in_progress'].includes(order.status))
-    ) {
-      res.status(400).json({ error: 'Cancel request is not available for this order.' });
-      return;
-    }
-    const existing = await req.db.queryOne(
-      "SELECT id FROM order_tasks WHERE order_id = ? AND task_type = ? AND status = 'pending'",
-      [orderId, action]
-    );
-    if (existing) {
-      res.status(409).json({ error: `A ${action} request is already pending for this order.` });
-      return;
-    }
-    const ins = await req.db.execute(
-      'INSERT INTO order_tasks (order_id, user_id, task_type, status) VALUES (?, ?, ?, ?)',
-      [orderId, user.id, action, 'pending']
-    );
-    await logActivity(req.db, user.id, `api_${action}_requested`, `Order #${orderId}`, getClientIp(req));
-    res.json({ [action]: ins.lastInsertRowid });
     return;
   }
 
-  res.status(400).json({ error: 'Unsupported API action.' });
+  await sendJson(400, { error: 'Unsupported API action.' });
 }
 
 smmApiV2Router.get('/', (_req, res) => {
-  res.status(405).json({ error: 'GET method is not allowed for API v2. Use POST with JSON or form-urlencoded body.' });
+  res
+    .status(405)
+    .json({ error: 'GET method is not allowed for API v2. Use POST with JSON or form-urlencoded body.' });
 });
 smmApiV2Router.post('/', apiV2Limiter, handleApiV2);

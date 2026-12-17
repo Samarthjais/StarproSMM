@@ -2,12 +2,20 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getClientIp, requireAuth } from '../middleware/auth.js';
 import {
+  checkOrderRefillStatus,
   getEffectiveServiceRate,
   OrderValidationError,
   placeOrder,
+  submitOrderTaskRequest,
 } from '../services/orderService.js';
+import {
+  getCustomerApiSummary,
+  issueUserApiKey,
+  revokeUserApiKeys,
+} from '../services/apiKeyService.js';
+import { recordWalletTransaction } from '../services/walletLedger.js';
 import { getSettingsMap, isModuleEnabled } from '../services/settings.js';
-import { generateApiKey, hashPassword, verifyPassword } from '../utils/crypto.js';
+import { hashPassword, verifyPassword } from '../utils/crypto.js';
 import { logActivity, logGuard } from '../services/audit.js';
 import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
 import {
@@ -287,51 +295,39 @@ panelRouter.post('/orders/:id/task', async (req, res) => {
     return;
   }
 
-  const order = await req.db.queryOne<{
-    id: number;
-    user_id: number;
-    service_id: number;
-    status: string;
-    refill_enabled: number;
-    cancel_enabled: number;
-  }>(
-    `SELECT o.id, o.user_id, o.service_id, o.status, s.refill_enabled, s.cancel_enabled
-     FROM orders o JOIN services s ON s.id = o.service_id
-     WHERE o.id = ? AND o.user_id = ?`,
-    [orderId, req.user!.id]
-  );
+  try {
+    const task = await submitOrderTaskRequest(req.db, {
+      userId: req.user!.id,
+      orderId,
+      taskType,
+      ipAddress: getClientIp(req),
+    });
+    res.status(201).json({ ok: true, taskId: task.taskId, status: task.status, message: task.message });
+  } catch (err) {
+    if (err instanceof OrderValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to submit order request.' });
+  }
+});
 
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
+panelRouter.get('/orders/tasks/:taskId/status', async (req, res) => {
+  const taskId = parsePositiveIntId(req.params.taskId);
+  if (!taskId) {
+    res.status(400).json({ error: 'Invalid task ID.' });
     return;
   }
-  if (taskType === 'refill' && (!order.refill_enabled || order.status !== 'completed')) {
-    res.status(400).json({ error: 'Refill is only available on completed refill-enabled orders.' });
-    return;
+  try {
+    const result = await checkOrderRefillStatus(req.db, req.user!.id, taskId);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof OrderValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to check refill status.' });
   }
-  if (
-    taskType === 'cancel' &&
-    (!order.cancel_enabled || !['pending', 'processing', 'in_progress'].includes(order.status))
-  ) {
-    res.status(400).json({ error: 'Cancel request is not available for this order.' });
-    return;
-  }
-
-  const existing = await req.db.queryOne(
-    "SELECT id FROM order_tasks WHERE order_id = ? AND task_type = ? AND status = 'pending'",
-    [orderId, taskType]
-  );
-  if (existing) {
-    res.status(409).json({ error: `A ${taskType} request is already pending for this order.` });
-    return;
-  }
-
-  await req.db.execute(
-    'INSERT INTO order_tasks (order_id, user_id, task_type, status) VALUES (?, ?, ?, ?)',
-    [orderId, req.user!.id, taskType, 'pending']
-  );
-  await logActivity(req.db, req.user!.id, `order_${taskType}_requested`, `Order #${orderId}`, getClientIp(req));
-  res.status(201).json({ ok: true });
 });
 
 panelRouter.get('/funds/methods', async (req, res) => {
@@ -522,7 +518,15 @@ panelRouter.get('/funds/transactions', async (req, res) => {
     [req.user!.id, req.user!.id]
   );
 
-  res.json({ payments, transfers });
+  const walletTransactions = await req.db.query(
+    `SELECT id, type, amount, balance_before, balance_after, reference_type, reference_id, note, created_at
+     FROM wallet_transactions
+     WHERE user_id = ?
+     ORDER BY id DESC LIMIT 150`,
+    [req.user!.id]
+  );
+
+  res.json({ payments, transfers, walletTransactions });
 });
 
 const transferSchema = z.object({
@@ -587,15 +591,19 @@ panelRouter.post('/transfer-funds', async (req, res) => {
         throw new Error('Insufficient balance for transfer.');
       }
 
+      const senderBefore = Number(sender.balance);
+      const senderAfter = Number((senderBefore - amount).toFixed(4));
       const debitRes = await tx.execute(
         "UPDATE users SET balance = ? WHERE id = ? AND status = 'active' AND balance >= ?",
-        [Number((Number(sender.balance) - amount).toFixed(4)), sender.id, amount]
+        [senderAfter, sender.id, amount]
       );
       if (debitRes.changes !== 1) {
         throw new Error('Insufficient balance for transfer.');
       }
+      const receiverBefore = Number(receiver.balance);
+      const receiverAfter = Number((receiverBefore + amount).toFixed(4));
       await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
-        Number((Number(receiver.balance) + amount).toFixed(4)),
+        receiverAfter,
         receiver.id,
       ]);
 
@@ -603,6 +611,27 @@ panelRouter.post('/transfer-funds', async (req, res) => {
         'INSERT INTO fund_transfers (sender_id, receiver_id, amount, fee, note) VALUES (?, ?, ?, 0, ?)',
         [sender.id, receiver.id, amount, parsed.data.note]
       );
+
+      await recordWalletTransaction(tx, {
+        userId: sender.id,
+        type: 'transfer_out',
+        amount: -amount,
+        balanceBefore: senderBefore,
+        balanceAfter: senderAfter,
+        referenceType: 'transfer',
+        referenceId: ins.lastInsertRowid,
+        note: `Transfer to ${receiver.username}`,
+      });
+      await recordWalletTransaction(tx, {
+        userId: receiver.id,
+        type: 'transfer_in',
+        amount,
+        balanceBefore: receiverBefore,
+        balanceAfter: receiverAfter,
+        referenceType: 'transfer',
+        referenceId: ins.lastInsertRowid,
+        note: `Transfer from ${sender.username}`,
+      });
 
       await logActivity(
         tx,
@@ -829,10 +858,12 @@ panelRouter.post('/child-panels', async (req, res) => {
       if (Number(u.balance) < price) {
         throw new Error(`Insufficient balance. Child panel costs $${price}/month.`);
       }
+      const beforeBal = Number(u.balance);
+      const afterBal = Number((beforeBal - price).toFixed(4));
       const debitRes = await tx.execute(
         "UPDATE users SET balance = ?, spent = ? WHERE id = ? AND status = 'active' AND balance >= ?",
         [
-          Number((Number(u.balance) - price).toFixed(4)),
+          afterBal,
           Number((Number(u.spent) + price).toFixed(4)),
           req.user!.id,
           price,
@@ -853,6 +884,16 @@ panelRouter.post('/child-panels', async (req, res) => {
           offsetDaysSqlStr(30),
         ]
       );
+      await recordWalletTransaction(tx, {
+        userId: req.user!.id,
+        type: 'child_panel',
+        amount: -price,
+        balanceBefore: beforeBal,
+        balanceAfter: afterBal,
+        referenceType: 'child_panel',
+        referenceId: ins.lastInsertRowid,
+        note: `Child panel order (${parsed.data.domain})`,
+      });
       await logActivity(tx, req.user!.id, 'child_panel_ordered', parsed.data.domain, getClientIp(req));
       return ins.lastInsertRowid;
     });
@@ -955,9 +996,30 @@ panelRouter.put('/account', async (req, res) => {
   res.json({ ok: true });
 });
 
+panelRouter.get('/api-keys', async (req, res) => {
+  const summary = await getCustomerApiSummary(req.db, req.user!.id);
+  res.json(summary);
+});
+
+panelRouter.post('/api-keys/generate', async (req, res) => {
+  const label = String(req.body?.label || 'Primary API Key').trim().slice(0, 60) || 'Primary API Key';
+  const issued = await issueUserApiKey(req.db, req.user!.id, label);
+  await logActivity(req.db, req.user!.id, 'api_key_generated', `Generated API v2 key (${issued.prefix})`, getClientIp(req));
+  res.status(201).json({
+    id: issued.id,
+    api_key: issued.apiKey,
+    prefix: issued.prefix,
+  });
+});
+
+panelRouter.post('/api-keys/revoke', async (req, res) => {
+  await revokeUserApiKeys(req.db, req.user!.id);
+  await logActivity(req.db, req.user!.id, 'api_key_revoked', 'User revoked active API v2 key', getClientIp(req));
+  res.json({ ok: true });
+});
+
 panelRouter.post('/account/rotate-key', async (req, res) => {
-  const nextKey = generateApiKey();
-  await req.db.execute('UPDATE users SET api_key = ? WHERE id = ?', [nextKey, req.user!.id]);
-  await logActivity(req.db, req.user!.id, 'api_key_rotated', 'User rotated API v2 key', getClientIp(req));
-  res.json({ api_key: nextKey });
+  const issued = await issueUserApiKey(req.db, req.user!.id, 'Primary API Key');
+  await logActivity(req.db, req.user!.id, 'api_key_rotated', `User rotated API v2 key (${issued.prefix})`, getClientIp(req));
+  res.json({ api_key: issued.apiKey, prefix: issued.prefix });
 });

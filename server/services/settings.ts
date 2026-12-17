@@ -1,5 +1,6 @@
 import type { DbClient } from '../db/adapter.js';
 import type { PublicSiteConfig } from '../../shared/types.js';
+import { config } from '../config.js';
 
 export async function getSettingsMap(db: DbClient): Promise<Record<string, string>> {
   const rows = await db.query<{ key: string; value: string }>('SELECT key, value FROM settings');
@@ -19,6 +20,9 @@ export async function setSetting(db: DbClient, key: string, value: string): Prom
 
 export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfig> {
   const s = await getSettingsMap(db);
+  const supabaseAuthEnabled = Boolean(
+    config.supabaseAuthSyncEnabled && config.supabaseUrl && config.supabasePublishableKey
+  );
   return {
     site_name: s.site_name || 'StarproSMM',
     site_title: s.site_title || 'StarproSMM',
@@ -49,6 +53,9 @@ export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfi
     recaptcha_enabled: s.recaptcha_enabled === '1',
     recaptcha_site_key: s.recaptcha_site_key || '',
     neon_auth_url: process.env.NEON_AUTH_BASE_URL || '',
+    supabase_auth_enabled: supabaseAuthEnabled,
+    supabase_url: supabaseAuthEnabled ? config.supabaseUrl : '',
+    supabase_publishable_key: supabaseAuthEnabled ? config.supabasePublishableKey : '',
   };
 }
 

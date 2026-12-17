@@ -1,5 +1,12 @@
 import type { DbClient } from './adapter.js';
 import { nowSqlStr } from './adapter.js';
+import { sha256 } from '../utils/crypto.js';
+
+function maskKeyForPrefix(rawKey: string): string {
+  const s = rawKey.trim();
+  if (s.length <= 10) return `${s.slice(0, 4)}••••`;
+  return `${s.slice(0, 7)}••••${s.slice(-4)}`;
+}
 
 interface Migration {
   version: number;
@@ -466,6 +473,190 @@ const migrations: Migration[] = [
         }
         await db.execRaw(
           "CREATE INDEX IF NOT EXISTS idx_payments_gateway_session ON payments(gateway_session_id) WHERE gateway_session_id != '';"
+        );
+      }
+    },
+  },
+  {
+    version: 5,
+    name: 'api_v2_enterprise_system',
+    up: async (db) => {
+      const isPg = db.dialect === 'postgres';
+      const pk = isPg ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+      const real = isPg ? 'DOUBLE PRECISION' : 'REAL';
+      const nowDefault = isPg
+        ? "DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+        : "DEFAULT (datetime('now'))";
+
+      await db.execRaw(`
+        CREATE TABLE IF NOT EXISTS api_keys (
+          id ${pk},
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          label TEXT NOT NULL DEFAULT 'Default Key',
+          key_prefix TEXT NOT NULL,
+          key_hash TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+          last_used_at TEXT,
+          created_at TEXT NOT NULL ${nowDefault},
+          revoked_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS api_request_logs (
+          id ${pk},
+          user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+          api_key_id INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+          action TEXT NOT NULL,
+          http_status INTEGER NOT NULL,
+          ip_address TEXT NOT NULL DEFAULT '',
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          outcome TEXT NOT NULL DEFAULT 'ok',
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL ${nowDefault}
+        );
+
+        CREATE TABLE IF NOT EXISTS api_rate_limits (
+          bucket_key TEXT PRIMARY KEY,
+          window_start INTEGER NOT NULL,
+          request_count INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS api_idempotency_keys (
+          id ${pk},
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          idempotency_key TEXT NOT NULL,
+          request_hash TEXT NOT NULL,
+          order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+          status_code INTEGER NOT NULL DEFAULT 200,
+          response_json TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL ${nowDefault},
+          UNIQUE(user_id, idempotency_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS provider_service_mappings (
+          id ${pk},
+          provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+          provider_service_id TEXT NOT NULL,
+          service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+          last_remote_rate ${real} NOT NULL DEFAULT 0,
+          is_available INTEGER NOT NULL DEFAULT 1,
+          last_seen_at TEXT,
+          created_at TEXT NOT NULL ${nowDefault},
+          updated_at TEXT NOT NULL ${nowDefault},
+          UNIQUE(provider_id, provider_service_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+          id ${pk},
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          type TEXT NOT NULL,
+          amount ${real} NOT NULL,
+          balance_before ${real} NOT NULL,
+          balance_after ${real} NOT NULL,
+          reference_type TEXT NOT NULL DEFAULT '',
+          reference_id INTEGER,
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL ${nowDefault}
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_api_logs_user ON api_request_logs(user_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_api_idempotency_exp ON api_idempotency_keys(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_provider_mappings_svc ON provider_service_mappings(service_id);
+        CREATE INDEX IF NOT EXISTS idx_wallet_tx_user ON wallet_transactions(user_id, created_at);
+      `);
+
+      if (isPg) {
+        await db.execRaw(`
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS api_version TEXT NOT NULL DEFAULT 'auto';
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS detected_format TEXT NOT NULL DEFAULT '';
+
+          ALTER TABLE services ADD COLUMN IF NOT EXISTS margin_type TEXT NOT NULL DEFAULT 'percentage';
+          ALTER TABLE services ADD COLUMN IF NOT EXISTS fixed_margin DOUBLE PRECISION NOT NULL DEFAULT 0;
+          ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_price_locked INTEGER NOT NULL DEFAULT 0;
+
+          ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_state TEXT NOT NULL DEFAULT 'not_needed';
+          ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_attempts INTEGER NOT NULL DEFAULT 0;
+
+          ALTER TABLE order_tasks ADD COLUMN IF NOT EXISTS provider_task_id TEXT NOT NULL DEFAULT '';
+          ALTER TABLE order_tasks ADD COLUMN IF NOT EXISTS provider_status TEXT NOT NULL DEFAULT '';
+        `);
+      } else {
+        const provCols = await db.query<{ name: string }>('PRAGMA table_info(providers)');
+        const provHas = new Set(provCols.map((c) => c.name));
+        if (!provHas.has('api_version')) {
+          await db.execRaw("ALTER TABLE providers ADD COLUMN api_version TEXT NOT NULL DEFAULT 'auto';");
+        }
+        if (!provHas.has('detected_format')) {
+          await db.execRaw("ALTER TABLE providers ADD COLUMN detected_format TEXT NOT NULL DEFAULT '';");
+        }
+
+        const svcCols = await db.query<{ name: string }>('PRAGMA table_info(services)');
+        const svcHas = new Set(svcCols.map((c) => c.name));
+        if (!svcHas.has('margin_type')) {
+          await db.execRaw("ALTER TABLE services ADD COLUMN margin_type TEXT NOT NULL DEFAULT 'percentage';");
+        }
+        if (!svcHas.has('fixed_margin')) {
+          await db.execRaw('ALTER TABLE services ADD COLUMN fixed_margin REAL NOT NULL DEFAULT 0;');
+        }
+        if (!svcHas.has('custom_price_locked')) {
+          await db.execRaw('ALTER TABLE services ADD COLUMN custom_price_locked INTEGER NOT NULL DEFAULT 0;');
+        }
+
+        const ordCols = await db.query<{ name: string }>('PRAGMA table_info(orders)');
+        const ordHas = new Set(ordCols.map((c) => c.name));
+        if (!ordHas.has('dispatch_state')) {
+          await db.execRaw("ALTER TABLE orders ADD COLUMN dispatch_state TEXT NOT NULL DEFAULT 'not_needed';");
+        }
+        if (!ordHas.has('dispatch_attempts')) {
+          await db.execRaw('ALTER TABLE orders ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0;');
+        }
+
+        const taskCols = await db.query<{ name: string }>('PRAGMA table_info(order_tasks)');
+        const taskHas = new Set(taskCols.map((c) => c.name));
+        if (!taskHas.has('provider_task_id')) {
+          await db.execRaw("ALTER TABLE order_tasks ADD COLUMN provider_task_id TEXT NOT NULL DEFAULT '';");
+        }
+        if (!taskHas.has('provider_status')) {
+          await db.execRaw("ALTER TABLE order_tasks ADD COLUMN provider_status TEXT NOT NULL DEFAULT '';");
+        }
+      }
+
+      // Migrate any existing plaintext user API keys into SHA-256 hashed api_keys rows
+      const existingUsers = await db.query<{ id: number; api_key: string }>(
+        'SELECT id, api_key FROM users'
+      );
+      for (const u of existingUsers) {
+        const raw = String(u.api_key || '').trim();
+        if (!raw || raw.startsWith('hashed:') || raw.startsWith('revoked:')) continue;
+        const hash = sha256(raw);
+        await db.execute(
+          `INSERT INTO api_keys (user_id, label, key_prefix, key_hash, status)
+           VALUES (?, 'Default Key', ?, ?, 'active')
+           ON CONFLICT (key_hash) DO NOTHING`,
+          [u.id, maskKeyForPrefix(raw), hash]
+        );
+        await db.execute('UPDATE users SET api_key = ? WHERE id = ?', [`hashed:${hash}`, u.id]);
+      }
+
+      // Backfill provider_service_mappings for all existing provider-linked services
+      const linkedServices = await db.query<{
+        id: number;
+        provider_id: number;
+        provider_service_id: string;
+        provider_rate: number;
+        is_active: number;
+      }>(
+        'SELECT id, provider_id, provider_service_id, provider_rate, is_active FROM services WHERE provider_id IS NOT NULL AND provider_service_id IS NOT NULL'
+      );
+      const now = nowSqlStr();
+      for (const s of linkedServices) {
+        await db.execute(
+          `INSERT INTO provider_service_mappings (
+            provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+          [s.provider_id, String(s.provider_service_id), s.id, Number(s.provider_rate || 0), s.is_active ? 1 : 0, now]
         );
       }
     },

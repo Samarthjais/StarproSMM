@@ -305,81 +305,292 @@ export function BlogPostPage() {
 
 export function ApiDocsPage() {
   const { user, site } = useApp();
-  const [copied, setCopied] = useState(false);
+  const [lang, setLang] = useState<'curl' | 'php' | 'python'>('curl');
+  const [copiedId, setCopiedId] = useState('');
   const endpoint = `${window.location.origin}/api/v2`;
 
-  function copyKey() {
-    if (!user?.api_key) return;
-    void navigator.clipboard.writeText(user.api_key);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+  function copySnippet(id: string, text: string) {
+    void navigator.clipboard?.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(''), 1500);
   }
 
+  const actions = [
+    {
+      name: 'services',
+      title: '1. Service List',
+      desc: 'Returns all active services with effective user rates, min/max quantities, and feature flags.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'services' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "services"\n}`,
+      res: `[\n  {\n    "service": 1,\n    "name": "Instagram Followers [High Quality]",\n    "type": "Default",\n    "category": "Instagram",\n    "rate": "1.8500",\n    "min": "50",\n    "max": "50000",\n    "description": "Fast start, refill enabled",\n    "dripfeed": true,\n    "refill": true,\n    "cancel": true\n  }\n]`,
+    },
+    {
+      name: 'add',
+      title: '2. Add Order (Idempotent)',
+      desc: 'Validates quantity and balance atomically, submits to linked providers, and supports Idempotency-Key retries.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'add' },
+        { k: 'service', v: 'Service ID (integer)' },
+        { k: 'link', v: 'Target URL or username' },
+        { k: 'quantity', v: 'Order quantity (within min/max)' },
+        { k: 'idempotency_key', v: 'Optional UUID or Idempotency-Key header (prevents duplicate charges)' },
+        { k: 'runs / interval', v: 'Optional drip-feed runs and interval minutes' },
+        { k: 'comments', v: 'Optional newline-separated comments (Custom Comments services)' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "add",\n  "service": 1,\n  "link": "https://instagram.com/handle",\n  "quantity": 1000,\n  "idempotency_key": "ord-9f41e8c2"\n}`,
+      res: `{\n  "order": 2419\n}`,
+    },
+    {
+      name: 'status',
+      title: '3. Order Status (Single)',
+      desc: 'Returns current status, charge, start_count, and remains for a single order owned by your account.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'status' },
+        { k: 'order', v: 'Order ID (integer)' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "status",\n  "order": 2419\n}`,
+      res: `{\n  "charge": "1.8500",\n  "start_count": "1240",\n  "status": "in_progress",\n  "remains": "420",\n  "currency": "USD"\n}`,
+    },
+    {
+      name: 'orders',
+      title: '4. Multiple Orders Status',
+      desc: 'Fetch up to 100 order statuses in a single request using comma-separated IDs.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'status' },
+        { k: 'orders', v: 'Comma-separated order IDs (max 100)' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "status",\n  "orders": "2419,2420,9999"\n}`,
+      res: `{\n  "2419": { "charge": "1.8500", "start_count": "1240", "status": "completed", "remains": "0", "currency": "USD" },\n  "2420": { "charge": "0.9500", "start_count": "0", "status": "pending", "remains": "500", "currency": "USD" },\n  "9999": { "error": "Incorrect order ID" }\n}`,
+    },
+    {
+      name: 'balance',
+      title: '5. Account Balance',
+      desc: 'Returns your current available wallet balance and currency code.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'balance' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "balance"\n}`,
+      res: `{\n  "balance": "142.7500",\n  "currency": "USD"\n}`,
+    },
+    {
+      name: 'refill',
+      title: '6. Create Refill',
+      desc: 'Requests a refill on completed, refill-enabled orders and forwards to the upstream provider.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'refill' },
+        { k: 'order', v: 'Completed order ID' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "refill",\n  "order": 2419\n}`,
+      res: `{\n  "refill": 88\n}`,
+    },
+    {
+      name: 'refill_status',
+      title: '7. Refill Status',
+      desc: 'Checks live refill status by single refill ID or comma-separated refills array.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'refill_status' },
+        { k: 'refill / refills', v: 'Single refill ID or comma-separated refill IDs' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "refill_status",\n  "refill": 88\n}`,
+      res: `{\n  "status": "Completed"\n}`,
+    },
+    {
+      name: 'cancel',
+      title: '8. Cancel Order',
+      desc: 'Submits a cancellation request for active orders on cancel-enabled services.',
+      params: [
+        { k: 'key', v: 'Your API v2 key' },
+        { k: 'action', v: 'cancel' },
+        { k: 'order', v: 'Active order ID' },
+      ],
+      req: `{\n  "key": "YOUR_API_KEY",\n  "action": "cancel",\n  "order": 2420\n}`,
+      res: `{\n  "cancel": 14\n}`,
+    },
+  ];
+
+  const clientSnippets: Record<'curl' | 'php' | 'python', string> = {
+    curl: `curl -X POST "${endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "Idempotency-Key: ord-$(date +%s)" \\\n  -d '{"key":"YOUR_API_KEY","action":"add","service":1,"link":"https://instagram.com/handle","quantity":1000}'`,
+    php: `<?php\nclass StarProSmmApi {\n  private string $url = '${endpoint}';\n  private string $key;\n  public function __construct(string $key) { $this->key = $key; }\n\n  public function request(array $params, ?string $idempotencyKey = null): array {\n    $ch = curl_init($this->url);\n    $headers = ['Content-Type: application/json'];\n    if ($idempotencyKey) $headers[] = 'Idempotency-Key: ' . $idempotencyKey;\n    curl_setopt_array($ch, [\n      CURLOPT_RETURNTRANSFER => true,\n      CURLOPT_POST => true,\n      CURLOPT_HTTPHEADER => $headers,\n      CURLOPT_POSTFIELDS => json_encode(array_merge(['key' => $this->key], $params)),\n    ]);\n    $raw = curl_exec($ch);\n    curl_close($ch);\n    return json_decode($raw ?: '{}', true) ?: [];\n  }\n}\n\n$api = new StarProSmmApi('YOUR_API_KEY');\n$order = $api->request(['action' => 'add', 'service' => 1, 'link' => 'https://instagram.com/handle', 'quantity' => 1000], uniqid('ord_', true));`,
+    python: `import uuid\nimport requests\n\nAPI_URL = "${endpoint}"\nAPI_KEY = "YOUR_API_KEY"\n\nresp = requests.post(\n    API_URL,\n    headers={"Idempotency-Key": str(uuid.uuid4())},\n    json={\n        "key": API_KEY,\n        "action": "add",\n        "service": 1,\n        "link": "https://instagram.com/handle",\n        "quantity": 1000,\n    },\n    timeout=20,\n)\nprint(resp.status_code, resp.json())`,
+  };
+
   return (
-    <div className="space-y-6 max-w-4xl">
-      <div className="flex items-center gap-3">
-        <div className="h-10 w-10 rounded-xl brand-btn flex items-center justify-center">
-          <Code2 className="h-5 w-5 text-white" />
+    <div className="space-y-6 max-w-5xl">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="h-10 w-10 rounded-xl brand-btn flex items-center justify-center shrink-0">
+            <Code2 className="h-5 w-5 text-white" />
+          </div>
+          <div>
+            <h1 className="text-2xl font-bold">{site?.site_name || 'StarproSMM'} API v2 Documentation</h1>
+            <p className="text-xs text-slate-400">
+              Production SMM Panel Reseller API • Standard POST JSON &amp; Form-Urlencoded
+            </p>
+          </div>
         </div>
-        <div>
-          <h1 className="text-2xl font-bold">{site?.site_name || 'StarproSMM'} API v2</h1>
-          <p className="text-xs text-slate-400">Standard JSON SMM Reseller API</p>
-        </div>
+        {user ? (
+          <Link
+            to="/account"
+            className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 whitespace-nowrap shrink-0"
+          >
+            Manage API Keys &amp; Logs &rarr;
+          </Link>
+        ) : (
+          <Link
+            to="/login"
+            className="rounded-xl brand-btn px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+          >
+            Sign In for API Key
+          </Link>
+        )}
       </div>
 
       <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3 text-xs sm:text-sm">
-        <div className="grid sm:grid-cols-2 gap-4">
+        <div className="grid sm:grid-cols-3 gap-4">
           <div>
-            <div className="text-slate-400 text-xs">API URL</div>
-            <div className="font-mono text-cyan-300 mt-1">{endpoint}</div>
+            <div className="text-slate-400 text-xs">API Endpoint</div>
+            <div className="flex items-center gap-2 mt-1">
+              <code className="font-mono text-cyan-300 truncate">{endpoint}</code>
+              <button
+                type="button"
+                onClick={() => copySnippet('endpoint', endpoint)}
+                className="text-slate-400 hover:text-cyan-300 shrink-0"
+              >
+                {copiedId === 'endpoint' ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              </button>
+            </div>
           </div>
           <div>
-            <div className="text-slate-400 text-xs">HTTP Method / Format</div>
-            <div className="font-mono mt-1">POST only • application/json or form-urlencoded</div>
+            <div className="text-slate-400 text-xs">HTTP Method &amp; Encoding</div>
+            <div className="font-mono text-xs mt-1 text-slate-200">
+              POST only • JSON or x-www-form-urlencoded
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400 text-xs">Rate Limit &amp; Security</div>
+            <div className="font-mono text-xs mt-1 text-slate-200">
+              120 req/min per key • SHA-256 hashed
+            </div>
           </div>
         </div>
         {user && (
-          <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
-            <div className="truncate">
-              <span className="text-slate-400 text-xs">Your API Key: </span>
-              <code className="font-mono text-emerald-300">{user.api_key}</code>
+          <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div>
+              <span className="text-slate-400">Active Key Prefix: </span>
+              <code className="font-mono text-emerald-300">
+                {user.api_key_prefix || 'Not generated'}
+              </code>
+              <span className="ml-2 text-slate-500">
+                ({user.api_key_status === 'active' ? 'Active' : 'Generate or rotate in Account Console'})
+              </span>
             </div>
-            <button
-              type="button"
-              onClick={copyKey}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs hover:bg-slate-800"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copied' : 'Copy'}
-            </button>
+            <Link to="/account" className="text-cyan-300 hover:underline">
+              Open Key Console
+            </Link>
           </div>
         )}
       </div>
 
-      <div className="grid sm:grid-cols-2 gap-4 text-xs">
-        {[
-          {
-            title: 'Service List',
-            body: `{\n  "key": "YOUR_API_KEY",\n  "action": "services"\n}`,
-          },
-          {
-            title: 'Place Order',
-            body: `{\n  "key": "YOUR_API_KEY",\n  "action": "add",\n  "service": 1,\n  "link": "https://instagram.com/handle",\n  "quantity": 1000\n}`,
-          },
-          {
-            title: 'Order Status',
-            body: `{\n  "key": "YOUR_API_KEY",\n  "action": "status",\n  "order": 101\n}`,
-          },
-          {
-            title: 'Account Balance',
-            body: `{\n  "key": "YOUR_API_KEY",\n  "action": "balance"\n}`,
-          },
-        ].map((ex) => (
-          <div key={ex.title} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-2">
-            <div className="font-semibold text-sm">{ex.title}</div>
-            <pre className="rounded-xl bg-slate-950 p-3 text-cyan-300 overflow-x-auto">{ex.body}</pre>
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-bold text-sm">Client Integration Examples</h2>
+          <div className="flex items-center gap-1.5 text-xs">
+            {(['curl', 'php', 'python'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setLang(tab)}
+                className={`rounded-lg px-3 py-1 font-mono uppercase ${
+                  lang === tab
+                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                    : 'border border-slate-700 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => copySnippet(`code-${lang}`, clientSnippets[lang])}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800"
+            >
+              {copiedId === `code-${lang}` ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+              Copy
+            </button>
           </div>
-        ))}
+        </div>
+        <pre className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs font-mono text-cyan-300 overflow-x-auto">
+          {clientSnippets[lang]}
+        </pre>
+      </div>
+
+      <div className="space-y-4">
+        <h2 className="font-bold text-base">Supported API Actions</h2>
+        <div className="grid gap-4">
+          {actions.map((act) => (
+            <div key={act.name} className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3 text-xs">
+              <div>
+                <h3 className="font-bold text-sm text-slate-100">{act.title}</h3>
+                <p className="text-slate-400 mt-0.5">{act.desc}</p>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 divide-y divide-slate-800/70">
+                {act.params.map((p) => (
+                  <div key={p.k} className="px-3 py-2 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-4">
+                    <code className="font-mono text-cyan-300 sm:w-44 shrink-0">{p.k}</code>
+                    <span className="text-slate-300">{p.v}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="grid md:grid-cols-2 gap-3">
+                <div>
+                  <div className="text-[11px] text-slate-400 mb-1">Request Payload</div>
+                  <pre className="rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-cyan-300 overflow-x-auto">
+                    {act.req}
+                  </pre>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-400 mb-1">Example JSON Response</div>
+                  <pre className="rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-emerald-300 overflow-x-auto">
+                    {act.res}
+                  </pre>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2 text-xs">
+        <h2 className="font-bold text-sm">HTTP Status &amp; Error Responses</h2>
+        <div className="grid sm:grid-cols-2 gap-2 pt-1 font-mono">
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-amber-300">400</span> — Invalid parameters, quantity limits, or ineligible refill/cancel
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-rose-300">401</span> — Invalid or revoked API key
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-rose-300">402</span> — Insufficient wallet balance
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-rose-300">403</span> — Account suspended or API v2 module disabled
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-rose-300">404</span> — Order or refill ID not found on your account
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+            <span className="text-amber-300">409 / 429</span> — Idempotency conflict or rate limit exceeded (120/min)
+          </div>
+        </div>
       </div>
     </div>
   );

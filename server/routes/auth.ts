@@ -19,6 +19,7 @@ import {
 } from '../utils/crypto.js';
 import { getSettingsMap } from '../services/settings.js';
 import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
+import { issueUserApiKey } from '../services/apiKeyService.js';
 import { logActivity, logGuard } from '../services/audit.js';
 import { sendMail } from '../services/mail.js';
 import { nowSqlStr, offsetHoursSqlStr } from '../db/adapter.js';
@@ -26,6 +27,7 @@ import {
   linkSupabaseOnLogin,
   syncPasswordToSupabase,
   syncSignupToSupabase,
+  verifySupabaseJwt,
 } from '../services/supabaseClient.js';
 
 export const authRouter = Router();
@@ -141,7 +143,8 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
   const emailVerified = settings.email_verification_required === '1' ? 0 : 1;
   const userReferralCode = generateReferralCode(username);
 
-  const userId = await req.db.transaction(async (tx) => {
+  const { userId, initialApiKey, initialKeyPrefix } = await req.db.transaction(async (tx) => {
+    const tempKeyMarker = `pending:${generateApiKey()}`;
     const insertRes = await tx.execute(
       `INSERT INTO users (
         username, email, password_hash, first_name, last_name, phone, role, permissions_json,
@@ -155,7 +158,7 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
         first_name,
         last_name,
         phone,
-        generateApiKey(),
+        tempKeyMarker,
         defaultCurrency,
         userReferralCode,
         referrerId,
@@ -166,8 +169,9 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
       ]
     );
     const id = insertRes.lastInsertRowid;
+    const issued = await issueUserApiKey(tx, id, 'Default Key');
     await logActivity(tx, id, 'signup', `Registered user ${username}`, ip);
-    return id;
+    return { userId: id, initialApiKey: issued.apiKey, initialKeyPrefix: issued.prefix };
   });
 
   const supabaseSync = await syncSignupToSupabase(req.db, {
@@ -190,7 +194,10 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
   const row = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [userId]))!;
   const csrfToken = await createSessionCookies(req, res, userId);
   res.status(201).json({
-    user: toSafeUser(row),
+    user: {
+      ...toSafeUser(row, { prefix: initialKeyPrefix, status: 'active' }),
+      api_key: initialApiKey,
+    },
     csrfToken,
     supabase_synced: supabaseSync.synced,
   });
@@ -367,4 +374,117 @@ authRouter.post('/reset-password/confirm', authLimiter, async (req, res) => {
   await syncPasswordToSupabase(targetUser?.supabase_uid, parsed.data.password);
 
   res.json({ ok: true });
+});
+
+const supabaseSessionSchema = z.object({
+  access_token: z.string().trim().min(20).max(8192),
+});
+
+authRouter.post('/supabase-session', authLimiter, async (req, res) => {
+  if (!config.supabaseAuthSyncEnabled || !config.supabaseUrl) {
+    res.status(503).json({ error: 'Supabase Auth sign-in is not enabled on this server.' });
+    return;
+  }
+
+  const parsed = supabaseSessionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'A valid Supabase access token is required.' });
+    return;
+  }
+
+  const claims = await verifySupabaseJwt(parsed.data.access_token);
+  if (!claims || !claims.sub) {
+    res.status(401).json({ error: 'Invalid or expired Supabase session token.' });
+    return;
+  }
+
+  const ip = getClientIp(req);
+  const now = nowSqlStr();
+
+  let userRow = await req.db.queryOne<DbUserRow>(
+    'SELECT * FROM users WHERE supabase_uid = ?',
+    [claims.sub]
+  );
+
+  if (!userRow && claims.email) {
+    const emailMatch = await req.db.queryOne<DbUserRow>(
+      "SELECT * FROM users WHERE LOWER(email) = LOWER(?) AND role = 'user'",
+      [claims.email]
+    );
+    if (emailMatch) {
+      await req.db.execute(
+        'UPDATE users SET supabase_uid = COALESCE(supabase_uid, ?), last_login_at = ?, last_login_ip = ? WHERE id = ?',
+        [claims.sub, now, ip, emailMatch.id]
+      );
+      userRow = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [emailMatch.id]))!;
+    }
+  }
+
+  if (!userRow) {
+    const settings = await getSettingsMap(req.db);
+    if (settings.registration_enabled === '0') {
+      res.status(403).json({ error: 'New user registrations are currently disabled.' });
+      return;
+    }
+    if (!claims.email) {
+      res.status(400).json({ error: 'Supabase account does not include an email address.' });
+      return;
+    }
+
+    const baseName =
+      claims.email
+        .split('@')[0]
+        .replace(/[^a-zA-Z0-9_.-]/g, '')
+        .slice(0, 20) || 'member';
+    let candidateUsername = baseName.length >= 3 ? baseName : `${baseName}smm`;
+    const dupUser = await req.db.queryOne('SELECT id FROM users WHERE LOWER(username) = LOWER(?)', [
+      candidateUsername,
+    ]);
+    if (dupUser) {
+      candidateUsername = `${candidateUsername.slice(0, 16)}_${generateToken(3)}`;
+    }
+
+    const defaultCurrency = settings.default_currency || 'USD';
+    const userReferralCode = generateReferralCode(candidateUsername);
+
+    const newUserId = await req.db.transaction(async (tx) => {
+      const ins = await tx.execute(
+        `INSERT INTO users (
+          username, email, password_hash, first_name, last_name, phone, role, permissions_json,
+          status, balance, api_key, currency_code, referral_code, referred_by, email_verified,
+          supabase_uid, last_login_at, last_login_ip
+        ) VALUES (?, ?, ?, '', '', '', 'user', '{}', 'active', 0, ?, ?, ?, NULL, 1, ?, ?, ?)`,
+        [
+          candidateUsername,
+          claims.email!,
+          hashPassword(generateToken(32)),
+          `pending:${generateApiKey()}`,
+          defaultCurrency,
+          userReferralCode,
+          claims.sub,
+          now,
+          ip,
+        ]
+      );
+      await issueUserApiKey(tx, ins.lastInsertRowid, 'Default Key');
+      await logActivity(tx, ins.lastInsertRowid, 'supabase_login', 'Signed in via Supabase Auth', ip);
+      return ins.lastInsertRowid;
+    });
+
+    userRow = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [newUserId]))!;
+  } else {
+    if (userRow.status !== 'active') {
+      res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
+      return;
+    }
+    await req.db.execute('UPDATE users SET last_login_at = ?, last_login_ip = ? WHERE id = ?', [
+      now,
+      ip,
+      userRow.id,
+    ]);
+    await logActivity(req.db, userRow.id, 'supabase_login', 'Signed in via Supabase Auth', ip);
+  }
+
+  const csrfToken = await createSessionCookies(req, res, userRow.id);
+  res.json({ user: toSafeUser(userRow), csrfToken });
 });

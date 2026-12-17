@@ -57,6 +57,9 @@ export interface PublicSiteConfig {
   recaptcha_enabled: boolean;
   recaptcha_site_key: string;
   neon_auth_url: string;
+  supabase_auth_enabled?: boolean;
+  supabase_url?: string;
+  supabase_publishable_key?: string;
 }
 
 export interface CurrencyItem {
@@ -82,6 +85,8 @@ export interface SafeUser {
   spent: number;
   debit_limit: number;
   api_key: string;
+  api_key_prefix?: string;
+  api_key_status?: 'active' | 'revoked' | 'none';
   currency_code: string;
   referral_code: string;
   email_verified: number;

@@ -21,6 +21,10 @@ import {
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
+  Copy,
+  Check,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useApp } from '@/context/AppContext';
@@ -119,8 +123,21 @@ export function AdminDashboard() {
   const [dbInfo, setDbInfo] = useState<{
     dialect: 'postgres' | 'sqlite';
     supabase_configured: boolean;
+    supabase_auth_sync_enabled?: boolean;
+    supabase_project_id?: string | null;
     supabase_host: string | null;
+    supabase_has_publishable_key?: boolean;
+    supabase_has_service_role?: boolean;
+    supabase_jwks_configured?: boolean;
     supabase_linked_users: number;
+    secrets?: {
+      has_database_url: boolean;
+      has_pg_password: boolean;
+      has_supabase_project_id: boolean;
+      has_publishable_key: boolean;
+      has_secret_key: boolean;
+      strict_postgres: boolean;
+    };
     pg?: {
       configured: boolean;
       connected: boolean;
@@ -136,6 +153,25 @@ export function AdminDashboard() {
     };
   } | null>(null);
   const [testingPg, setTestingPg] = useState(false);
+  const [testingSupabase, setTestingSupabase] = useState(false);
+  const [verifyingSchema, setVerifyingSchema] = useState(false);
+  const [schemaInfo, setSchemaInfo] = useState<{
+    ok: boolean;
+    target: 'postgres' | 'sqlite';
+    active_dialect: 'postgres' | 'sqlite';
+    postgres_configured: boolean;
+    postgres_reachable: boolean;
+    applied_migrations: Array<{ version: number; name: string; applied_at: string }>;
+    expected_migration_version: number;
+    missing_tables: string[];
+    present_tables: string[];
+    profiles_table_ready: boolean;
+    profiles_rls_enabled: boolean | null;
+    supabase_linked_users: number;
+    error: string | null;
+  } | null>(null);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pgTestFeedback, setPgTestFeedback] = useState<{
     ok: boolean;
     message: string;
@@ -223,6 +259,91 @@ export function AdminDashboard() {
       });
     } finally {
       setTestingPg(false);
+    }
+  }
+
+  async function handleVerifySchema() {
+    setVerifyingSchema(true);
+    setPgTestFeedback(null);
+    try {
+      const res = await apiFetch<NonNullable<typeof schemaInfo>>('/api/admin/database/verify', {
+        method: 'POST',
+      });
+      setSchemaInfo(res);
+      const latestMig = res.applied_migrations.reduce((m, r) => Math.max(m, r.version), 0);
+      if (res.ok) {
+        const targetLabel = res.target === 'postgres' ? 'Supabase PostgreSQL' : 'Local SQLite';
+        const rlsLabel =
+          res.target === 'postgres'
+            ? res.profiles_table_ready
+              ? `, profiles RLS ${res.profiles_rls_enabled ? 'enabled' : 'disabled'}`
+              : ', profiles table optional (run schema.sql if needed)'
+            : '';
+        setPgTestFeedback({
+          ok: true,
+          message: `Schema verified on ${targetLabel}: ${res.present_tables.length} core tables present, migrations v${latestMig}/${res.expected_migration_version}${rlsLabel}.`,
+        });
+      } else {
+        setPgTestFeedback({
+          ok: false,
+          message: res.error || 'Database schema verification found missing tables or migrations.',
+        });
+      }
+    } catch (err) {
+      setPgTestFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to verify database schema.',
+      });
+    } finally {
+      setVerifyingSchema(false);
+    }
+  }
+
+  function handleCopyEnvKey(text: string) {
+    void navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedKey(text);
+    setTimeout(() => {
+      setCopiedKey((prev) => (prev === text ? null : prev));
+    }, 1800);
+  }
+
+  async function handleTestSupabase() {
+    setTestingSupabase(true);
+    setPgTestFeedback(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        project_id: string | null;
+        project_host: string | null;
+        auth_reachable: boolean;
+        jwks_reachable: boolean;
+        email_auth_enabled: boolean | null;
+        signup_enabled: boolean | null;
+        latency_ms: number | null;
+        error: string | null;
+      }>('/api/admin/supabase/test', { method: 'POST' });
+
+      if (res.ok) {
+        const ms = res.latency_ms !== null ? `${res.latency_ms}ms` : 'ok';
+        const jwks = res.jwks_reachable ? 'JWKS verified' : 'JWKS unavailable';
+        const auth = res.email_auth_enabled ? 'Email Auth active' : 'Auth API online';
+        setPgTestFeedback({
+          ok: true,
+          message: `Supabase API verified (${res.project_host || res.project_id}, ${auth}, ${jwks}, ${ms}).`,
+        });
+      } else {
+        setPgTestFeedback({
+          ok: false,
+          message: res.error || 'Supabase API connection test failed.',
+        });
+      }
+    } catch (err) {
+      setPgTestFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to test Supabase API connection.',
+      });
+    } finally {
+      setTestingSupabase(false);
     }
   }
 
@@ -475,23 +596,214 @@ export function AdminDashboard() {
                         )}
 
                         <div className="text-slate-400">
-                          {dbInfo.supabase_configured
-                            ? `Supabase Auth & Profile Sync active (${dbInfo.supabase_host}) · ${dbInfo.supabase_linked_users} synced accounts`
-                            : 'Set PGPASSWORD (or DATABASE_URL), SUPABASE_URL, and SUPABASE_PUBLISHABLE_KEY in environment secrets for cloud persistence.'}
+                          {dbInfo.supabase_host || dbInfo.supabase_project_id
+                            ? `Supabase Project ${dbInfo.supabase_project_id || dbInfo.supabase_host} · ${
+                                dbInfo.supabase_configured
+                                  ? `Auth Sync active (${dbInfo.supabase_linked_users} synced accounts)`
+                                  : dbInfo.supabase_has_publishable_key
+                                    ? 'Publishable key loaded (Auth Sync disabled in env)'
+                                    : 'Add SUPABASE_PUBLISHABLE_KEY to enable Supabase API'
+                              }`
+                            : 'Set SUPABASE_PROJECT_ID, SUPABASE_PUBLISHABLE_KEY, and PGPASSWORD (or DATABASE_URL) in environment secrets for full cloud persistence.'}
                         </div>
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={testingPg}
-                      onClick={() => void handleTestPooler()}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${testingPg ? 'animate-spin' : ''}`} />
-                      <span>{testingPg ? 'Testing Pooler…' : 'Test Pooler Connection'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={testingSupabase}
+                        onClick={() => void handleTestSupabase()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${testingSupabase ? 'animate-spin' : ''}`} />
+                        <span>{testingSupabase ? 'Testing Supabase…' : 'Test Supabase API'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={testingPg}
+                        onClick={() => void handleTestPooler()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${testingPg ? 'animate-spin' : ''}`} />
+                        <span>{testingPg ? 'Testing Pooler…' : 'Test Pooler Connection'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={verifyingSchema}
+                        onClick={() => void handleVerifySchema()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-400/50 hover:text-indigo-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${verifyingSchema ? 'animate-spin' : ''}`} />
+                        <span>{verifyingSchema ? 'Verifying Schema…' : 'Verify Schema'}</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {dbInfo.secrets && (
+                    <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px]">
+                        <span className="inline-flex items-center gap-1.5 text-slate-300">
+                          {dbInfo.secrets.has_supabase_project_id && dbInfo.secrets.has_publishable_key ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                          )}
+                          <span>
+                            Public Keys:{' '}
+                            <span className="text-slate-400">
+                              {dbInfo.secrets.has_supabase_project_id && dbInfo.secrets.has_publishable_key
+                                ? 'Configured'
+                                : 'Missing'}
+                            </span>
+                          </span>
+                        </span>
+
+                        <span className="inline-flex items-center gap-1.5 text-slate-300">
+                          {dbInfo.secrets.has_pg_password || dbInfo.secrets.has_database_url ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                          )}
+                          <span>
+                            Postgres Secret:{' '}
+                            <span className="text-slate-400">
+                              {dbInfo.secrets.has_database_url
+                                ? 'DATABASE_URL Set'
+                                : dbInfo.secrets.has_pg_password
+                                  ? 'PGPASSWORD Set'
+                                  : 'Required for Cloud DB'}
+                            </span>
+                          </span>
+                        </span>
+
+                        <span className="inline-flex items-center gap-1.5 text-slate-300">
+                          {dbInfo.secrets.has_secret_key ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span>
+                            Service Key:{' '}
+                            <span className="text-slate-400">
+                              {dbInfo.secrets.has_secret_key ? 'Set' : 'Optional (Admin Sync)'}
+                            </span>
+                          </span>
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowSetupGuide((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-400 hover:text-cyan-300 whitespace-nowrap"
+                      >
+                        <span>{showSetupGuide ? 'Hide Setup Guide' : 'Secrets & SQL Setup Guide'}</span>
+                        {showSetupGuide ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {showSetupGuide && (
+                    <div className="pt-3 border-t border-slate-800/80 space-y-2.5 text-[11px] text-slate-300">
+                      <div className="font-medium text-slate-200">
+                        Environment Secrets Checklist (Set in AI Studio Secrets or Vercel Env Vars)
+                      </div>
+                      <div className="divide-y divide-slate-800/80">
+                        {[
+                          {
+                            envVar: 'PGPASSWORD',
+                            desc: 'Supabase Database password for Session Pooler persistence (or provide full DATABASE_URL).',
+                            ready: Boolean(dbInfo.secrets?.has_pg_password || dbInfo.secrets?.has_database_url),
+                          },
+                          {
+                            envVar: 'SUPABASE_SECRET_KEY',
+                            desc: 'Optional Supabase sb_secret key for backend admin user creation and profile metadata sync.',
+                            ready: Boolean(dbInfo.secrets?.has_secret_key),
+                          },
+                          {
+                            envVar: 'DB_STRICT_POSTGRES=true',
+                            desc: 'Optional strict production flag that disables local SQLite fallback when deploying to Vercel.',
+                            ready: Boolean(dbInfo.secrets?.strict_postgres),
+                          },
+                        ].map((row) => (
+                          <div
+                            key={row.envVar}
+                            className="py-2 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <code className="font-mono text-cyan-300">{row.envVar}</code>
+                                <span className="text-slate-500">·</span>
+                                <span className={row.ready ? 'text-emerald-400' : 'text-amber-300'}>
+                                  {row.ready ? 'Configured' : 'Not set'}
+                                </span>
+                              </div>
+                              <div className="text-slate-400">{row.desc}</div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyEnvKey(row.envVar)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                            >
+                              {copiedKey === row.envVar ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>Copy Key</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-slate-400">
+                        After adding <code className="font-mono text-slate-200">PGPASSWORD</code>, restart the server so startup migrations (v1–v5) run automatically, or execute <code className="font-mono text-slate-200">schema.sql</code> inside the Supabase SQL Editor to enable <code className="font-mono text-slate-200">public.profiles</code> RLS policies, then run <span className="text-slate-200 font-medium">Verify Schema</span>.
+                      </p>
+                    </div>
+                  )}
+
+                  {schemaInfo && (
+                    <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-slate-300 tabular-nums">
+                      <span>
+                        Schema Target:{' '}
+                        <span className="font-medium text-white">
+                          {schemaInfo.target === 'postgres' ? 'Supabase PostgreSQL' : 'Local SQLite'}
+                        </span>
+                      </span>
+                      <span>
+                        Core Tables:{' '}
+                        <span className="font-mono text-emerald-400">
+                          {schemaInfo.present_tables.length}/{schemaInfo.present_tables.length + schemaInfo.missing_tables.length}
+                        </span>
+                      </span>
+                      <span>
+                        Migrations:{' '}
+                        <span className="font-mono text-cyan-300">
+                          v{schemaInfo.applied_migrations.reduce((m, r) => Math.max(m, r.version), 0)} / v{schemaInfo.expected_migration_version}
+                        </span>
+                      </span>
+                      {schemaInfo.target === 'postgres' && (
+                        <span>
+                          Profiles RLS:{' '}
+                          <span className={schemaInfo.profiles_rls_enabled ? 'text-emerald-400' : 'text-amber-300'}>
+                            {schemaInfo.profiles_table_ready
+                              ? schemaInfo.profiles_rls_enabled
+                                ? 'Enabled'
+                                : 'Disabled'
+                              : 'Not Created'}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   {(pgTestFeedback || (!dbInfo.pg?.connected && dbInfo.pg?.lastError)) && (
                     <div

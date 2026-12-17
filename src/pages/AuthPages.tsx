@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch, setCsrfToken } from '@/lib/api';
+import { SupabaseAuthCardSection } from '@/components/SupabaseAuthCardSection';
 import type { SafeUser } from '@shared/types';
 
 export function SignupPage() {
@@ -192,6 +193,9 @@ export function SignupPage() {
             {submitting ? 'Creating Account...' : 'Create Account'}
           </button>
         </form>
+
+        <SupabaseAuthCardSection mode="signup" initialEmail={form.email} />
+
         <p className="text-center text-xs text-slate-400">
           Already have an account?{' '}
           <Link to="/login" className="text-cyan-400 font-semibold hover:underline">

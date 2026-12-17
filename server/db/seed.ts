@@ -203,7 +203,7 @@ async function seedWithClient(db: DbClient): Promise<void> {
           username, email, password_hash, first_name, last_name, role, permissions_json,
           status, balance, api_key, currency_code, referral_code, email_verified
         ) VALUES (?, ?, ?, 'Super', 'Admin', 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1)`,
-        [envUser, envEmail, hashPassword(envPass), generateApiKey(), generateReferralCode(envUser)]
+        [envUser, envEmail, hashPassword(envPass), `hashed:${generateApiKey()}`, generateReferralCode(envUser)]
       );
     } else {
       await db.execute(

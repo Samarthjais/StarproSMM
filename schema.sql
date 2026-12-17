@@ -337,10 +337,115 @@ CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
 CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id, updated_at);
-ALTER TABLE public.users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON public.users(supabase_uid) WHERE supabase_uid IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_guard_created ON guard_logs(created_at);
+
+-- Migration v2–v5 idempotent column & table additions for full StarProSMM API V2 & auto-sync parity
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON public.users(supabase_uid) WHERE supabase_uid IS NOT NULL;
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_amount DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_state TEXT NOT NULL DEFAULT 'not_needed';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_attempts INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE order_tasks ADD COLUMN IF NOT EXISTS provider_task_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE order_tasks ADD COLUMN IF NOT EXISTS provider_status TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_sync_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS sync_interval_minutes INTEGER NOT NULL DEFAULT 15;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_disable_missing INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS auto_import_new INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS default_markup_pct DOUBLE PRECISION NOT NULL DEFAULT 25;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_service_sync_at TEXT;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_order_sync_at TEXT;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS api_version TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS detected_format TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE services ADD COLUMN IF NOT EXISTS margin_type TEXT NOT NULL DEFAULT 'percentage';
+ALTER TABLE services ADD COLUMN IF NOT EXISTS fixed_margin DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_price_locked INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_type TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_session_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payload TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_payments_gateway_session ON payments(gateway_session_id) WHERE gateway_session_id != '';
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT 'Default Key',
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  last_used_at TEXT,
+  created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS api_request_logs (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  api_key_id INTEGER REFERENCES api_keys(id) ON DELETE SET NULL,
+  action TEXT NOT NULL,
+  http_status INTEGER NOT NULL,
+  ip_address TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT 'ok',
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE TABLE IF NOT EXISTS api_rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS api_idempotency_keys (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  status_code INTEGER NOT NULL DEFAULT 200,
+  response_json TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  UNIQUE(user_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS provider_service_mappings (
+  id SERIAL PRIMARY KEY,
+  provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  provider_service_id TEXT NOT NULL,
+  service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+  last_remote_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+  is_available INTEGER NOT NULL DEFAULT 1,
+  last_seen_at TEXT,
+  created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  UNIQUE(provider_id, provider_service_id)
+);
+
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  balance_before DOUBLE PRECISION NOT NULL,
+  balance_after DOUBLE PRECISION NOT NULL,
+  reference_type TEXT NOT NULL DEFAULT '',
+  reference_id INTEGER,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_api_logs_user ON api_request_logs(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_api_idempotency_exp ON api_idempotency_keys(expires_at);
+CREATE INDEX IF NOT EXISTS idx_provider_mappings_svc ON provider_service_mappings(service_id);
+CREATE INDEX IF NOT EXISTS idx_wallet_tx_user ON wallet_transactions(user_id, created_at);
 
 -- Supabase Auth linked profiles table with Row Level Security (RLS) and auto-sync trigger
 -- Runs automatically on Supabase (where auth.users exists) and safely skips on plain PostgreSQL
@@ -423,7 +528,10 @@ $supabase$;
 INSERT INTO schema_migrations (version, name, applied_at)
 VALUES
   (1, 'initial_starprosmm_schema', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
-  (2, 'add_users_supabase_uid', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  (2, 'add_users_supabase_uid', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (3, 'add_orders_refunded_amount', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (4, 'add_payment_gateway_and_provider_autosync', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (5, 'api_v2_enterprise_system', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

@@ -76,12 +76,33 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
-export function getSupabaseStatus(): {
+export interface SupabaseStatusSummary {
   configured: boolean;
+  auth_sync_enabled: boolean;
+  project_id: string | null;
   project_host: string | null;
+  has_publishable_key: boolean;
   has_service_role: boolean;
   jwks_configured: boolean;
-} {
+}
+
+export interface SupabaseTestResult {
+  ok: boolean;
+  configured: boolean;
+  auth_sync_enabled: boolean;
+  project_id: string | null;
+  project_host: string | null;
+  auth_reachable: boolean;
+  jwks_reachable: boolean;
+  email_auth_enabled: boolean | null;
+  signup_enabled: boolean | null;
+  has_publishable_key: boolean;
+  has_service_role: boolean;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export function getSupabaseStatus(): SupabaseStatusSummary {
   let host: string | null = null;
   if (isValidSupabaseUrl(config.supabaseUrl)) {
     try {
@@ -90,12 +111,124 @@ export function getSupabaseStatus(): {
       host = null;
     }
   }
+  const projectId =
+    config.supabaseProjectId ||
+    (host && host.endsWith('.supabase.co') ? host.split('.')[0] : null);
+
   return {
     configured: isSupabaseConfigured(),
+    auth_sync_enabled: config.supabaseAuthSyncEnabled,
+    project_id: projectId || null,
     project_host: host,
+    has_publishable_key: Boolean(config.supabasePublishableKey),
     has_service_role: Boolean(getEffectiveSecretKey()),
     jwks_configured: Boolean(getEffectiveJwksUrl()),
   };
+}
+
+export async function testSupabaseConnection(): Promise<SupabaseTestResult> {
+  const status = getSupabaseStatus();
+  const apiKey = config.supabasePublishableKey || getEffectiveSecretKey();
+  const hasCredentials = isValidSupabaseUrl(config.supabaseUrl) && Boolean(apiKey);
+
+  if (!hasCredentials) {
+    return {
+      ok: false,
+      configured: false,
+      auth_sync_enabled: status.auth_sync_enabled,
+      project_id: status.project_id,
+      project_host: status.project_host,
+      auth_reachable: false,
+      jwks_reachable: false,
+      email_auth_enabled: null,
+      signup_enabled: null,
+      has_publishable_key: status.has_publishable_key,
+      has_service_role: status.has_service_role,
+      latency_ms: null,
+      error: 'SUPABASE_PROJECT_ID / SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are not configured.',
+    };
+  }
+
+  const started = Date.now();
+  try {
+    const authRes = await fetchWithTimeout(`${config.supabaseUrl}/auth/v1/settings`, {
+      headers: {
+        apikey: apiKey,
+        Accept: 'application/json',
+      },
+    });
+    const latencyMs = Date.now() - started;
+
+    if (!authRes.ok) {
+      return {
+        ok: false,
+        configured: status.configured,
+        auth_sync_enabled: status.auth_sync_enabled,
+        project_id: status.project_id,
+        project_host: status.project_host,
+        auth_reachable: false,
+        jwks_reachable: false,
+        email_auth_enabled: null,
+        signup_enabled: null,
+        has_publishable_key: status.has_publishable_key,
+        has_service_role: status.has_service_role,
+        latency_ms: latencyMs,
+        error: `Supabase Auth returned HTTP ${authRes.status}. Verify your Project ID and Publishable API Key.`,
+      };
+    }
+
+    const authSettings = (await authRes.json().catch(() => ({}))) as {
+      external?: { email?: boolean };
+      disable_signup?: boolean;
+    };
+
+    let jwksReachable = false;
+    const jwksUrl = getEffectiveJwksUrl();
+    if (jwksUrl) {
+      try {
+        const jwksRes = await fetchWithTimeout(jwksUrl, {
+          headers: { Accept: 'application/json' },
+        });
+        jwksReachable = jwksRes.ok;
+      } catch {
+        jwksReachable = false;
+      }
+    }
+
+    return {
+      ok: true,
+      configured: status.configured,
+      auth_sync_enabled: status.auth_sync_enabled,
+      project_id: status.project_id,
+      project_host: status.project_host,
+      auth_reachable: true,
+      jwks_reachable: jwksReachable,
+      email_auth_enabled:
+        typeof authSettings.external?.email === 'boolean' ? authSettings.external.email : null,
+      signup_enabled:
+        typeof authSettings.disable_signup === 'boolean' ? !authSettings.disable_signup : null,
+      has_publishable_key: status.has_publishable_key,
+      has_service_role: status.has_service_role,
+      latency_ms: latencyMs,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: status.configured,
+      auth_sync_enabled: status.auth_sync_enabled,
+      project_id: status.project_id,
+      project_host: status.project_host,
+      auth_reachable: false,
+      jwks_reachable: false,
+      email_auth_enabled: null,
+      signup_enabled: null,
+      has_publishable_key: status.has_publishable_key,
+      has_service_role: status.has_service_role,
+      latency_ms: null,
+      error: err instanceof Error ? err.message : 'Unable to reach Supabase project API.',
+    };
+  }
 }
 
 function base64UrlDecode(segment: string): Buffer {

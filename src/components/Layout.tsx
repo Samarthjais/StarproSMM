@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
+import { getSupabaseBrowserClient } from '@/lib/supabase';
 import { toSafeAssetUrl, toSafeExternalUrl } from '@/utils/safeUrl';
 
 export function Layout({ children }: { children: React.ReactNode }) {
@@ -46,6 +47,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   async function handleLogout() {
     await apiFetch('/api/auth/logout', { method: 'POST' });
+    await getSupabaseBrowserClient({
+      url: site?.supabase_url || undefined,
+      publishableKey: site?.supabase_publishable_key || undefined,
+    })
+      ?.auth.signOut()
+      .catch(() => {});
     await refreshAll();
     navigate('/login');
   }

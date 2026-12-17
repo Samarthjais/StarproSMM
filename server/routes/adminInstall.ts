@@ -172,7 +172,7 @@ adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
           hashPassword(password),
           first_name,
           last_name,
-          generateApiKey(),
+          `hashed:${generateApiKey()}`,
           generateReferralCode(username),
           now,
           ip,

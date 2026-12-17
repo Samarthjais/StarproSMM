@@ -89,6 +89,8 @@ export function resolvePostgresConfig(env: NodeJS.ProcessEnv = process.env): Res
   const strictMode = env.DB_STRICT_POSTGRES === 'true';
   const sslDisabled = env.PGSSLMODE === 'disable';
   const databaseUrl = env.DATABASE_URL?.trim() || '';
+  const projectId = (env.SUPABASE_PROJECT_ID || env.VITE_SUPABASE_PROJECT_ID || '').trim();
+  const defaultPoolerUser = projectId ? `postgres.${projectId}` : DEFAULT_SUPABASE_POOLER.user;
 
   if (databaseUrl) {
     if (/^postgres(?:ql)?:\/\//i.test(databaseUrl)) {
@@ -143,7 +145,7 @@ export function resolvePostgresConfig(env: NodeJS.ProcessEnv = process.env): Res
       const host = kv.host || DEFAULT_SUPABASE_POOLER.host;
       const port = Number(kv.port || DEFAULT_SUPABASE_POOLER.port) || 5432;
       const database = kv.dbname || kv.database || DEFAULT_SUPABASE_POOLER.database;
-      const user = kv.user || DEFAULT_SUPABASE_POOLER.user;
+      const user = kv.user || defaultPoolerUser;
       const password = kv.password || (env.PGPASSWORD || env.DB_PASSWORD || '').trim();
       const isLocal = isLocalPgHost(host) || sslDisabled || kv.sslmode === 'disable';
       if (!password && !isLocal) {
@@ -195,7 +197,7 @@ export function resolvePostgresConfig(env: NodeJS.ProcessEnv = process.env): Res
   const host = rawHost || DEFAULT_SUPABASE_POOLER.host;
   const port = Number(rawPort || DEFAULT_SUPABASE_POOLER.port) || 5432;
   const database = rawDatabase || DEFAULT_SUPABASE_POOLER.database;
-  const user = rawUser || DEFAULT_SUPABASE_POOLER.user;
+  const user = rawUser || defaultPoolerUser;
   const isLocal = isLocalPgHost(host) || sslDisabled;
 
   if (!rawPassword && !(isLocal && anyParamProvided)) {
@@ -458,4 +460,220 @@ export async function createSqliteBackup(db: DbClient, destFile: string): Promis
   const escaped = destFile.replace(/'/g, "''");
   await db.execRaw(`VACUUM INTO '${escaped}';`);
   return destFile;
+}
+
+export const EXPECTED_SCHEMA_TABLES = [
+  'schema_migrations',
+  'settings',
+  'currencies',
+  'users',
+  'sessions',
+  'categories',
+  'providers',
+  'services',
+  'orders',
+  'order_tasks',
+  'payment_methods',
+  'payments',
+  'api_keys',
+  'api_request_logs',
+  'api_rate_limits',
+  'api_idempotency_keys',
+  'provider_service_mappings',
+  'wallet_transactions',
+] as const;
+
+export interface DatabaseSchemaVerification {
+  ok: boolean;
+  target: 'postgres' | 'sqlite';
+  active_dialect: 'postgres' | 'sqlite';
+  postgres_configured: boolean;
+  postgres_reachable: boolean;
+  applied_migrations: Array<{ version: number; name: string; applied_at: string }>;
+  expected_migration_version: number;
+  missing_tables: string[];
+  present_tables: string[];
+  profiles_table_ready: boolean;
+  profiles_rls_enabled: boolean | null;
+  supabase_linked_users: number;
+  error: string | null;
+}
+
+export function getPostgresSecretsStatus(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    has_database_url: Boolean(env.DATABASE_URL?.trim()),
+    has_pg_password: Boolean((env.PGPASSWORD || env.DB_PASSWORD || '').trim()),
+    has_supabase_project_id: Boolean(
+      (env.SUPABASE_PROJECT_ID || env.VITE_SUPABASE_PROJECT_ID || config.supabaseProjectId || '').trim()
+    ),
+    has_publishable_key: Boolean(config.supabasePublishableKey),
+    has_secret_key: Boolean(config.supabaseSecretKey || config.supabaseServiceRoleKey),
+    strict_postgres: env.DB_STRICT_POSTGRES === 'true',
+  };
+}
+
+export async function verifyDatabaseSchema(activeDb: DbClient): Promise<DatabaseSchemaVerification> {
+  const expectedMigrationVersion = 5;
+  const resolved = resolvePostgresConfig();
+
+  // If PostgreSQL is configured, always inspect PostgreSQL directly so admin can verify cloud schema
+  if (resolved.configured && resolved.poolConfig) {
+    let pool: import('pg').Pool | null = null;
+    try {
+      const { Pool } = await import('pg');
+      dns.setDefaultResultOrder('ipv4first');
+      pool = new Pool({
+        ...resolved.poolConfig,
+        max: 1,
+        connectionTimeoutMillis: 6000,
+      });
+
+      const tableRes = await pool.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+      );
+      const tableSet = new Set(tableRes.rows.map((r) => String(r.table_name)));
+      const presentTables = EXPECTED_SCHEMA_TABLES.filter((t) => tableSet.has(t));
+      const missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !tableSet.has(t));
+
+      let appliedMigrations: Array<{ version: number; name: string; applied_at: string }> = [];
+      if (tableSet.has('schema_migrations')) {
+        const migRes = await pool.query<{ version: number; name: string; applied_at: string }>(
+          'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
+        );
+        appliedMigrations = migRes.rows.map((r) => ({
+          version: Number(r.version),
+          name: String(r.name),
+          applied_at: String(r.applied_at),
+        }));
+      }
+
+      const profilesReady = tableSet.has('profiles');
+      let profilesRlsEnabled: boolean | null = null;
+      if (profilesReady) {
+        const rlsRes = await pool.query<{ relrowsecurity: boolean }>(
+          `SELECT c.relrowsecurity
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relname = 'profiles'`
+        );
+        if (rlsRes.rows[0]) {
+          profilesRlsEnabled = Boolean(rlsRes.rows[0].relrowsecurity);
+        }
+      }
+
+      let linkedUsers = 0;
+      if (tableSet.has('users')) {
+        const linkedRes = await pool.query<{ c: string | number }>(
+          'SELECT COUNT(*) AS c FROM users WHERE supabase_uid IS NOT NULL'
+        );
+        linkedUsers = Number(linkedRes.rows[0]?.c || 0);
+      }
+
+      const latestVersion = appliedMigrations.reduce((max, m) => Math.max(max, m.version), 0);
+      return {
+        ok: missingTables.length === 0 && latestVersion >= expectedMigrationVersion,
+        target: 'postgres',
+        active_dialect: activeDb.dialect,
+        postgres_configured: true,
+        postgres_reachable: true,
+        applied_migrations: appliedMigrations,
+        expected_migration_version: expectedMigrationVersion,
+        missing_tables: missingTables,
+        present_tables: presentTables,
+        profiles_table_ready: profilesReady,
+        profiles_rls_enabled: profilesRlsEnabled,
+        supabase_linked_users: linkedUsers,
+        error:
+          missingTables.length > 0
+            ? `Missing tables in public schema: ${missingTables.join(', ')}`
+            : null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        target: 'postgres',
+        active_dialect: activeDb.dialect,
+        postgres_configured: true,
+        postgres_reachable: false,
+        applied_migrations: [],
+        expected_migration_version: expectedMigrationVersion,
+        missing_tables: [...EXPECTED_SCHEMA_TABLES],
+        present_tables: [],
+        profiles_table_ready: false,
+        profiles_rls_enabled: null,
+        supabase_linked_users: 0,
+        error: sanitizePgError(err),
+      };
+    } finally {
+      if (pool) {
+        await pool.end().catch(() => {});
+      }
+    }
+  }
+
+  // Fallback inspection on active SQLite database (with postgres_configured: false reported clearly)
+  if (activeDb.dialect === 'sqlite') {
+    const sqliteTables = await activeDb.query<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table'"
+    );
+    const tableSet = new Set(sqliteTables.map((r) => String(r.name)));
+    const presentTables = EXPECTED_SCHEMA_TABLES.filter((t) => tableSet.has(t));
+    const missingTables = EXPECTED_SCHEMA_TABLES.filter((t) => !tableSet.has(t));
+
+    let appliedMigrations: Array<{ version: number; name: string; applied_at: string }> = [];
+    if (tableSet.has('schema_migrations')) {
+      appliedMigrations = await activeDb.query<{ version: number; name: string; applied_at: string }>(
+        'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
+      );
+    }
+
+    let linkedUsers = 0;
+    if (tableSet.has('users')) {
+      const row = await activeDb.queryOne<{ c: number | string }>(
+        'SELECT COUNT(*) AS c FROM users WHERE supabase_uid IS NOT NULL'
+      );
+      linkedUsers = Number(row?.c || 0);
+    }
+
+    const latestVersion = appliedMigrations.reduce((max, m) => Math.max(max, m.version), 0);
+    return {
+      ok: missingTables.length === 0 && latestVersion >= expectedMigrationVersion,
+      target: 'sqlite',
+      active_dialect: activeDb.dialect,
+      postgres_configured: false,
+      postgres_reachable: false,
+      applied_migrations: appliedMigrations.map((m) => ({
+        version: Number(m.version),
+        name: String(m.name),
+        applied_at: String(m.applied_at),
+      })),
+      expected_migration_version: expectedMigrationVersion,
+      missing_tables: missingTables,
+      present_tables: presentTables,
+      profiles_table_ready: false,
+      profiles_rls_enabled: null,
+      supabase_linked_users: linkedUsers,
+      error: null,
+    };
+  }
+
+  // Active postgres client without resolved env config (unlikely edge case)
+  const migRows = await activeDb.query<{ version: number; name: string; applied_at: string }>(
+    'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC'
+  );
+  return {
+    ok: migRows.some((m) => Number(m.version) >= expectedMigrationVersion),
+    target: 'postgres',
+    active_dialect: 'postgres',
+    postgres_configured: true,
+    postgres_reachable: true,
+    applied_migrations: migRows,
+    expected_migration_version: expectedMigrationVersion,
+    missing_tables: [],
+    present_tables: [...EXPECTED_SCHEMA_TABLES],
+    profiles_table_ready: false,
+    profiles_rls_enabled: null,
+    supabase_linked_users: 0,
+    error: null,
+  };
 }

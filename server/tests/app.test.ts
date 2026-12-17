@@ -66,7 +66,8 @@ async function reqJson<T = Record<string, unknown>>(
   method: string,
   urlPath: string,
   body?: unknown,
-  includeCsrf = true
+  includeCsrf = true,
+  extraHeaders?: Record<string, string>
 ): Promise<{ status: number; data: T }> {
   const headers: Record<string, string> = {};
   if (jar && jar.header()) {
@@ -78,6 +79,9 @@ async function reqJson<T = Record<string, unknown>>(
   }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
 
   const res = await fetch(`${baseUrl}${urlPath}`, {
@@ -1543,4 +1547,742 @@ describe('StarproSMM Full Integration Suite', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('manages hashed customer API keys, enforces DB rate limits & idempotency, logs usage safely, and isolates orders on /api/v2', async () => {
+    const c1Jar = new CookieJar();
+    const c1Login = await reqJson(baseUrl, c1Jar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'UpdatedPass!2026',
+    });
+    assert.equal(c1Login.status, 200);
+
+    // /api/auth/me never leaks plaintext API key; returns masked prefix instead
+    const meRes = await reqJson<{
+      user: {
+        api_key: string;
+        api_key_prefix: string;
+        api_key_status: string;
+      };
+    }>(baseUrl, c1Jar, 'GET', '/api/auth/me');
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.data.user.api_key, '');
+    assert.ok(meRes.data.user.api_key_prefix.includes('••••'));
+    assert.equal(meRes.data.user.api_key_status, 'active');
+
+    // Generate a fresh hashed key via Customer API Console
+    const genRes = await reqJson<{ id: number; api_key: string; prefix: string }>(
+      baseUrl,
+      c1Jar,
+      'POST',
+      '/api/panel/api-keys/generate',
+      { label: 'Reseller Automation' }
+    );
+    assert.equal(genRes.status, 201);
+    const freshKey = genRes.data.api_key;
+    assert.ok(freshKey.startsWith('sp_'));
+    assert.ok(genRes.data.prefix.includes('••••'));
+
+    // Previously active key for creator1 is revoked immediately
+    const oldKeyCheck = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: userApiKey,
+      action: 'balance',
+    });
+    assert.equal(oldKeyCheck.status, 401);
+
+    // Services action includes full metadata including description, refill, cancel
+    const svcList = await reqJson<
+      Array<{ service: number; description: string; refill: boolean; cancel: boolean }>
+    >(baseUrl, null, 'POST', '/api/v2', {
+      key: freshKey,
+      action: 'services',
+    });
+    assert.equal(svcList.status, 200);
+    assert.ok(Array.isArray(svcList.data) && svcList.data.length > 0);
+    assert.equal(typeof svcList.data[0].description, 'string');
+    assert.equal(typeof svcList.data[0].refill, 'boolean');
+    assert.equal(typeof svcList.data[0].cancel, 'boolean');
+
+    // Idempotency-Key prevents duplicate orders & double wallet deductions
+    const balBefore = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+      key: freshKey,
+      action: 'balance',
+    });
+    assert.equal(balBefore.status, 200);
+    const startBalance = Number(balBefore.data.balance);
+
+    const idemAdd1 = await reqJson<{ order: number }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/v2',
+      {
+        key: freshKey,
+        action: 'add',
+        service: 1,
+        link: 'https://instagram.com/idempotent_reseller_test',
+        quantity: 100,
+      },
+      false,
+      { 'Idempotency-Key': 'idem-key-starpro-001' }
+    );
+    assert.equal(idemAdd1.status, 200);
+    const createdOrderId = idemAdd1.data.order;
+    assert.ok(createdOrderId > 0);
+
+    const balAfterFirst = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+      key: freshKey,
+      action: 'balance',
+    });
+    const balanceAfterFirst = Number(balAfterFirst.data.balance);
+    assert.ok(balanceAfterFirst < startBalance);
+
+    // Replay same Idempotency-Key with same params -> returns same order ID, zero extra debit
+    const idemReplay = await reqJson<{ order: number }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/v2',
+      {
+        key: freshKey,
+        action: 'add',
+        service: 1,
+        link: 'https://instagram.com/idempotent_reseller_test',
+        quantity: 100,
+      },
+      false,
+      { 'Idempotency-Key': 'idem-key-starpro-001' }
+    );
+    assert.equal(idemReplay.status, 200);
+    assert.equal(idemReplay.data.order, createdOrderId);
+
+    const balAfterReplay = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+      key: freshKey,
+      action: 'balance',
+    });
+    assert.equal(Number(balAfterReplay.data.balance), balanceAfterFirst);
+
+    // Reuse same Idempotency-Key with DIFFERENT parameters -> 409 conflict
+    const idemMismatch = await reqJson<{ error: string }>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/v2',
+      {
+        key: freshKey,
+        action: 'add',
+        service: 1,
+        link: 'https://instagram.com/idempotent_reseller_test',
+        quantity: 200,
+      },
+      false,
+      { 'Idempotency-Key': 'idem-key-starpro-001' }
+    );
+    assert.equal(idemMismatch.status, 409);
+
+    // Batch multi-order status lookup + isolation for creator2
+    const genSecond = await reqJson<{ api_key: string }>(
+      baseUrl,
+      secondUserJar,
+      'POST',
+      '/api/panel/api-keys/generate',
+      { label: 'Creator2 Key' }
+    );
+    assert.equal(genSecond.status, 201);
+    const secondKey = genSecond.data.api_key;
+
+    const batchStatus = await reqJson<Record<string, { status?: string; error?: string }>>(
+      baseUrl,
+      null,
+      'POST',
+      '/api/v2',
+      {
+        key: freshKey,
+        action: 'status',
+        orders: `${createdOrderId},999999`,
+      }
+    );
+    assert.equal(batchStatus.status, 200);
+    assert.equal(batchStatus.data[String(createdOrderId)]?.status, 'pending');
+    assert.equal(batchStatus.data['999999']?.error, 'Incorrect order ID');
+
+    // Cross-customer order status & cancel blocked
+    const crossStatus = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: secondKey,
+      action: 'status',
+      order: createdOrderId,
+    });
+    assert.equal(crossStatus.status, 404);
+    const crossCancel = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: secondKey,
+      action: 'cancel',
+      order: createdOrderId,
+    });
+    assert.equal(crossCancel.status, 404);
+
+    // API summary returns usage logs + last_used_at, without exposing raw key
+    const apiConsole = await reqJson<{
+      key: { key_prefix: string; last_used_at: string | null } | null;
+      stats: { total_calls: number; error_calls: number };
+      logs: Array<{ action: string; outcome: string }>;
+    }>(baseUrl, c1Jar, 'GET', '/api/panel/api-keys');
+    assert.equal(apiConsole.status, 200);
+    assert.ok(apiConsole.data.key?.last_used_at);
+    assert.ok(apiConsole.data.stats.total_calls >= 4);
+    assert.ok(apiConsole.data.logs.some((l) => l.outcome === 'replayed'));
+    assert.equal(JSON.stringify(apiConsole.data).includes(freshKey), false);
+
+    // Rate-limit enforcement on a fresh key bucket using x-test-rate-limit=1
+    const genRl = await reqJson<{ api_key: string }>(
+      baseUrl,
+      secondUserJar,
+      'POST',
+      '/api/panel/api-keys/generate',
+      { label: 'RateLimit Test Key' }
+    );
+    assert.equal(genRl.status, 201);
+    const rlKey = genRl.data.api_key;
+
+    const rlFirst = await fetch(`${baseUrl}/api/v2`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-rate-limit': '1' },
+      body: JSON.stringify({ key: rlKey, action: 'balance' }),
+    });
+    assert.equal(rlFirst.status, 200);
+    assert.equal(rlFirst.headers.get('x-ratelimit-remaining'), '0');
+
+    const rlSecond = await fetch(`${baseUrl}/api/v2`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-rate-limit': '1' },
+      body: JSON.stringify({ key: rlKey, action: 'balance' }),
+    });
+    assert.equal(rlSecond.status, 429);
+    assert.ok(rlSecond.headers.get('retry-after'));
+
+    // Revoking key blocks subsequent /api/v2 calls
+    const revokeRes = await reqJson(baseUrl, c1Jar, 'POST', '/api/panel/api-keys/revoke');
+    assert.equal(revokeRes.status, 200);
+    const afterRevoke = await reqJson(baseUrl, null, 'POST', '/api/v2', {
+      key: freshKey,
+      action: 'balance',
+    });
+    assert.equal(afterRevoke.status, 401);
+
+    // Re-issue an active key for subsequent test
+    const reissue = await reqJson<{ api_key: string }>(
+      baseUrl,
+      c1Jar,
+      'POST',
+      '/api/panel/api-keys/generate',
+      { label: 'Active Reseller Key' }
+    );
+    assert.equal(reissue.status, 201);
+    userApiKey = reissue.data.api_key;
+  });
+
+  it('auto-detects v2_json provider adapter, supports fixed margins & locked custom prices, routes orders with refill_status, and handles explicit vs ambiguous dispatch failures', async () => {
+    const remoteJsonUrl = 'https://93.184.216.35/api/v2';
+    let catalogRate = '2.00';
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === remoteJsonUrl) {
+        const headers = new Headers(init?.headers || {});
+        const ct = headers.get('content-type') || '';
+        // Reject form-urlencoded so auto-detection falls through cleanly to v2_json
+        if (!ct.includes('application/json')) {
+          return new Response(JSON.stringify({ error: 'JSON body required' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        assert.equal(payload.key, 'json_provider_secret_888');
+        const action = String(payload.action || '');
+
+        if (action === 'balance') {
+          return new Response(JSON.stringify({ balance: '250.00', currency: 'USD' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'services') {
+          return new Response(
+            JSON.stringify([
+              {
+                service: '701',
+                name: 'TikTok Real Likes [JSON API]',
+                category: 'TikTok Synced',
+                type: 'Default',
+                rate: catalogRate,
+                min: '100',
+                max: '10000',
+                refill: true,
+                cancel: true,
+                dripfeed: false,
+                description: 'JSON v2 service',
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (action === 'add') {
+          const link = String(payload.link || '');
+          if (link.includes('explicit-reject')) {
+            return new Response(JSON.stringify({ error: 'Invalid target link rejected by provider' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (link.includes('timeout-hang')) {
+            return new Response('Upstream Gateway Timeout', { status: 504 });
+          }
+          return new Response(JSON.stringify({ order: 88001 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'status') {
+          if (payload.orders) {
+            return new Response(
+              JSON.stringify({
+                '88001': {
+                  status: 'Completed',
+                  start_count: '150',
+                  remains: '0',
+                  charge: '2.00',
+                  currency: 'USD',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              status: 'Completed',
+              start_count: '150',
+              remains: '0',
+              charge: '2.00',
+              currency: 'USD',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (action === 'refill') {
+          return new Response(JSON.stringify({ refill: 9901 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'refill_status') {
+          assert.equal(String(payload.refill), '9901');
+          return new Response(JSON.stringify({ status: 'Completed' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      // 1. Add provider with api_version='auto' -> auto-detects v2_json
+      const createProv = await reqJson<{ id: number; detected_format: string }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/providers',
+        {
+          name: 'JSON Protocol Provider',
+          api_url: remoteJsonUrl,
+          api_key: 'json_provider_secret_888',
+          api_version: 'auto',
+          auto_sync_enabled: false,
+        }
+      );
+      assert.equal(createProv.status, 201);
+      const provId = createProv.data.id;
+      assert.equal(createProv.data.detected_format, 'v2_json');
+
+      const testProv = await reqJson<{ ok: boolean; detected_format: string }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${provId}/test`
+      );
+      assert.equal(testProv.status, 200);
+      assert.equal(testProv.data.detected_format, 'v2_json');
+
+      // 2. Import All with fixed margin (+$1.50/1k -> $2.00 + $1.50 = $3.50)
+      const importAllRes = await reqJson<{ imported: number; skipped: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${provId}/import-services`,
+        {
+          import_all: true,
+          margin_type: 'fixed',
+          fixed_margin: 1.5,
+          sync_price: true,
+        }
+      );
+      assert.equal(importAllRes.status, 201);
+      assert.equal(importAllRes.data.imported, 1);
+
+      // Duplicate import without update_existing skips existing mapped service
+      const dupImport = await reqJson<{ imported: number; skipped: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${provId}/import-services`,
+        {
+          import_all: true,
+          margin_type: 'fixed',
+          fixed_margin: 1.5,
+        }
+      );
+      assert.equal(dupImport.status, 201);
+      assert.equal(dupImport.data.imported, 0);
+      assert.equal(dupImport.data.skipped, 1);
+
+      const importedSvc = await db.queryOne<{
+        id: number;
+        category_id: number;
+        name: string;
+        rate_per_1000: number;
+        min_qty: number;
+        max_qty: number;
+      }>(
+        'SELECT id, category_id, name, rate_per_1000, min_qty, max_qty FROM services WHERE provider_id = ? AND provider_service_id = ?',
+        [provId, '701']
+      );
+      assert.ok(importedSvc);
+      assert.equal(Number(importedSvc.rate_per_1000), 3.5);
+
+      // 3. Admin locks custom price ($9.99) -> upstream price change must NOT overwrite it during sync
+      const lockPriceRes = await reqJson(
+        baseUrl,
+        adminJar,
+        'PUT',
+        `/api/admin/services/${importedSvc.id}`,
+        {
+          category_id: importedSvc.category_id,
+          name: importedSvc.name,
+          package_type: 'default',
+          rate_per_1000: 9.99,
+          custom_price_locked: true,
+          sync_price: true,
+          min_qty: importedSvc.min_qty,
+          max_qty: importedSvc.max_qty,
+          refill_enabled: true,
+          cancel_enabled: true,
+        }
+      );
+      assert.equal(lockPriceRes.status, 200);
+
+      catalogRate = '4.00';
+      const syncAfterLock = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${provId}/sync-services`
+      );
+      assert.equal(syncAfterLock.status, 200);
+
+      const svcAfterSync = await db.queryOne<{ rate_per_1000: number; provider_rate: number }>(
+        'SELECT rate_per_1000, provider_rate FROM services WHERE id = ?',
+        [importedSvc.id]
+      );
+      assert.equal(Number(svcAfterSync?.rate_per_1000), 9.99);
+      assert.equal(Number(svcAfterSync?.provider_rate), 4);
+
+      // 4A. Successful order dispatch -> status sync -> refill -> refill_status
+      const okOrder = await reqJson<{ order: number }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'add',
+        service: importedSvc.id,
+        link: 'https://tiktok.com/@creator/video/1',
+        quantity: 100,
+      });
+      assert.equal(okOrder.status, 200);
+      const okOrderRow = await db.queryOne<{ provider_order_id: string; dispatch_state: string }>(
+        'SELECT provider_order_id, dispatch_state FROM orders WHERE id = ?',
+        [okOrder.data.order]
+      );
+      assert.equal(okOrderRow?.provider_order_id, '88001');
+      assert.equal(okOrderRow?.dispatch_state, 'submitted');
+
+      const syncOrderRes = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/orders/${okOrder.data.order}/sync`
+      );
+      assert.equal(syncOrderRes.status, 200);
+
+      const refillReq = await reqJson<{ refill: number }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'refill',
+        order: okOrder.data.order,
+      });
+      assert.equal(refillReq.status, 200);
+      assert.ok(refillReq.data.refill > 0);
+
+      const taskRow = await db.queryOne<{ provider_task_id: string }>(
+        'SELECT provider_task_id FROM order_tasks WHERE id = ?',
+        [refillReq.data.refill]
+      );
+      assert.equal(taskRow?.provider_task_id, '9901');
+
+      const refillStatusRes = await reqJson<{ status: string }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'refill_status',
+        refill: refillReq.data.refill,
+      });
+      assert.equal(refillStatusRes.status, 200);
+      assert.equal(refillStatusRes.data.status, 'Completed');
+
+      // 4B. Explicit provider error -> immediate atomic auto-refund & wallet ledger entry
+      const balBeforeExplicit = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'balance',
+      });
+      const explicitFail = await reqJson<{ error: string; order: number }>(
+        baseUrl,
+        null,
+        'POST',
+        '/api/v2',
+        {
+          key: userApiKey,
+          action: 'add',
+          service: importedSvc.id,
+          link: 'https://tiktok.com/@creator/explicit-reject',
+          quantity: 100,
+        }
+      );
+      assert.equal(explicitFail.status, 400);
+      assert.ok(explicitFail.data.order > 0);
+
+      const balAfterExplicit = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'balance',
+      });
+      assert.equal(Number(balAfterExplicit.data.balance), Number(balBeforeExplicit.data.balance));
+
+      const failedRow = await db.queryOne<{ status: string; dispatch_state: string }>(
+        'SELECT status, dispatch_state FROM orders WHERE id = ?',
+        [explicitFail.data.order]
+      );
+      assert.equal(failedRow?.status, 'canceled');
+      assert.equal(failedRow?.dispatch_state, 'failed_refunded');
+
+      const ledgerRefund = await db.queryOne<{ type: string }>(
+        "SELECT type FROM wallet_transactions WHERE reference_type = 'order' AND reference_id = ? AND type = 'order_refund'",
+        [explicitFail.data.order]
+      );
+      assert.equal(ledgerRefund?.type, 'order_refund');
+
+      // 4C. Ambiguous timeout / 504 -> holds balance in pending_reconciliation until admin reconciles
+      const balBeforeTimeout = Number(balAfterExplicit.data.balance);
+      const timeoutOrder = await reqJson<{ order: number }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'add',
+        service: importedSvc.id,
+        link: 'https://tiktok.com/@creator/timeout-hang',
+        quantity: 100,
+      });
+      assert.equal(timeoutOrder.status, 200);
+      const holdOrderId = timeoutOrder.data.order;
+
+      const holdRow = await db.queryOne<{ dispatch_state: string; provider_order_id: string | null }>(
+        'SELECT dispatch_state, provider_order_id FROM orders WHERE id = ?',
+        [holdOrderId]
+      );
+      assert.equal(holdRow?.dispatch_state, 'pending_reconciliation');
+      assert.equal(holdRow?.provider_order_id, null);
+
+      const balDuringHold = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'balance',
+      });
+      // Charged 0.999 ($9.99/1000 * 100), not auto-refunded while uncertain
+      assert.equal(Number((balBeforeTimeout - Number(balDuringHold.data.balance)).toFixed(4)), 0.999);
+
+      // Admin manually reconciles and refunds
+      const reconcileRes = await reqJson<{ ok: boolean; refunded_amount: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/orders/${holdOrderId}/reconcile`,
+        { resolution: 'refund', note: 'Verified upstream did not create order' }
+      );
+      assert.equal(reconcileRes.status, 200);
+      assert.equal(reconcileRes.data.ok, true);
+      assert.equal(Number(reconcileRes.data.refunded_amount), 0.999);
+
+      const balAfterReconcile = await reqJson<{ balance: string }>(baseUrl, null, 'POST', '/api/v2', {
+        key: userApiKey,
+        action: 'balance',
+      });
+      assert.equal(Number(balAfterReconcile.data.balance), balBeforeTimeout);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('verifies Supabase project connection probe, enforces admin RBAC, and exchanges valid Supabase JWTs securely', async () => {
+    const prevUrl = config.supabaseUrl;
+    const prevProj = config.supabaseProjectId;
+    const prevPub = config.supabasePublishableKey;
+    const prevJwks = config.supabaseJwksUrl;
+    const prevEnabled = config.supabaseAuthSyncEnabled;
+
+    // Non-admin cannot invoke /api/admin/supabase/test
+    const forbiddenSupabase = await reqJson(baseUrl, secondUserJar, 'POST', '/api/admin/supabase/test');
+    assert.equal(forbiddenSupabase.status, 403);
+
+    // Disabled /supabase-session returns 503 cleanly
+    config.supabaseAuthSyncEnabled = false;
+    const disabledSession = await reqJson(baseUrl, null, 'POST', '/api/auth/supabase-session', {
+      access_token: 'header.payload.signature_placeholder_value',
+    });
+    assert.equal(disabledSession.status, 503);
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+    jwk.kid = 'test-rsa-kid-1';
+    jwk.alg = 'RS256';
+    jwk.use = 'sig';
+
+    const mockSupabaseUrl = 'https://mockproj123.supabase.co';
+    config.supabaseUrl = mockSupabaseUrl;
+    config.supabaseProjectId = 'mockproj123';
+    config.supabasePublishableKey = 'sb_publishable_mock_test_key_001';
+    config.supabaseJwksUrl = `${mockSupabaseUrl}/auth/v1/.well-known/jwks.json`;
+    config.supabaseAuthSyncEnabled = true;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === `${mockSupabaseUrl}/auth/v1/settings`) {
+        const headers = new Headers(init?.headers || {});
+        assert.equal(headers.get('apikey'), 'sb_publishable_mock_test_key_001');
+        return new Response(
+          JSON.stringify({ external: { email: true }, disable_signup: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr === `${mockSupabaseUrl}/auth/v1/.well-known/jwks.json`) {
+        return new Response(JSON.stringify({ keys: [jwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      // 1. Admin Supabase connectivity test returns verified status
+      const probeRes = await reqJson<{
+        ok: boolean;
+        project_id: string | null;
+        auth_reachable: boolean;
+        jwks_reachable: boolean;
+        email_auth_enabled: boolean | null;
+      }>(baseUrl, adminJar, 'POST', '/api/admin/supabase/test');
+      assert.equal(probeRes.status, 200);
+      assert.equal(probeRes.data.ok, true);
+      assert.equal(probeRes.data.project_id, 'mockproj123');
+      assert.equal(probeRes.data.auth_reachable, true);
+      assert.equal(probeRes.data.jwks_reachable, true);
+      assert.equal(probeRes.data.email_auth_enabled, true);
+
+      // 2. Tampered JWT is rejected with 401
+      const badJwt = await reqJson(baseUrl, null, 'POST', '/api/auth/supabase-session', {
+        access_token: 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.invalid_signature',
+      });
+      assert.equal(badJwt.status, 401);
+
+      // 3. Valid RS256-signed Supabase JWT verifies against JWKS & issues HttpOnly session cookie
+      const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'test-rsa-kid-1' })).toString('base64url');
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          sub: '11111111-2222-3333-4444-555555555555',
+          email: 'supabase.member@starprosmm.test',
+          iss: `${mockSupabaseUrl}/auth/v1`,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        })
+      ).toString('base64url');
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(`${headerB64}.${payloadB64}`);
+      const sigB64 = signer.sign(privateKey).toString('base64url');
+
+      const sbJar = new CookieJar();
+      const sessionRes = await reqJson<{ user: { email: string; role: string } }>(
+        baseUrl,
+        sbJar,
+        'POST',
+        '/api/auth/supabase-session',
+        { access_token: `${headerB64}.${payloadB64}.${sigB64}` }
+      );
+      assert.equal(sessionRes.status, 200);
+      assert.equal(sessionRes.data.user.email, 'supabase.member@starprosmm.test');
+      assert.equal(sessionRes.data.user.role, 'user');
+      assert.ok(sbJar.get('starpro_sid'));
+
+      // 4. Public bootstrap exposes non-secret browser Supabase config when enabled
+      const bootRes = await reqJson<{
+        site: {
+          supabase_auth_enabled: boolean;
+          supabase_url: string;
+          supabase_publishable_key: string;
+        };
+      }>(baseUrl, null, 'GET', '/api/public/bootstrap');
+      assert.equal(bootRes.status, 200);
+      assert.equal(bootRes.data.site.supabase_auth_enabled, true);
+      assert.equal(bootRes.data.site.supabase_url, mockSupabaseUrl);
+      assert.equal(bootRes.data.site.supabase_publishable_key, 'sb_publishable_mock_test_key_001');
+
+      // 5. Admin database schema verify endpoint & RBAC + reports secret readiness booleans
+      const forbiddenVerify = await reqJson(baseUrl, secondUserJar, 'POST', '/api/admin/database/verify');
+      assert.equal(forbiddenVerify.status, 403);
+
+      const verifyRes = await reqJson<{
+        ok: boolean;
+        expected_migration_version: number;
+        present_tables: string[];
+        missing_tables: string[];
+        applied_migrations: Array<{ version: number }>;
+      }>(baseUrl, adminJar, 'POST', '/api/admin/database/verify');
+      assert.equal(verifyRes.status, 200);
+      assert.equal(verifyRes.data.ok, true);
+      assert.equal(verifyRes.data.expected_migration_version, 5);
+      assert.equal(verifyRes.data.missing_tables.length, 0);
+      assert.ok(verifyRes.data.present_tables.includes('api_keys'));
+      assert.ok(verifyRes.data.present_tables.includes('provider_service_mappings'));
+      assert.ok(verifyRes.data.present_tables.includes('wallet_transactions'));
+      assert.ok(verifyRes.data.applied_migrations.some((m) => m.version === 5));
+
+      const reportsRes = await reqJson<{
+        database: {
+          secrets: {
+            has_supabase_project_id: boolean;
+            has_publishable_key: boolean;
+            has_pg_password: boolean;
+          };
+        };
+      }>(baseUrl, adminJar, 'GET', '/api/admin/reports');
+      assert.equal(reportsRes.status, 200);
+      assert.equal(reportsRes.data.database.secrets.has_supabase_project_id, true);
+      assert.equal(reportsRes.data.database.secrets.has_publishable_key, true);
+    } finally {
+      config.supabaseUrl = prevUrl;
+      config.supabaseProjectId = prevProj;
+      config.supabasePublishableKey = prevPub;
+      config.supabaseJwksUrl = prevJwks;
+      config.supabaseAuthSyncEnabled = prevEnabled;
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+

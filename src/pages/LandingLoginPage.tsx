@@ -3,6 +3,7 @@ import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { Zap, Shield, Code2, Headphones, ArrowRight, CheckCircle2 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch, setCsrfToken } from '@/lib/api';
+import { SupabaseAuthCardSection } from '@/components/SupabaseAuthCardSection';
 import type { SafeUser } from '@shared/types';
 
 export function LandingLoginPage() {
@@ -146,6 +147,8 @@ export function LandingLoginPage() {
                 {submitting ? 'Signing in...' : 'Sign In'}
               </button>
             </form>
+
+            <SupabaseAuthCardSection mode="login" />
 
             {site?.registration_enabled !== false && (
               <p className="text-center text-xs text-slate-400">

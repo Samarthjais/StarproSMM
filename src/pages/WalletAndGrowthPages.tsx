@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Copy, Check, KeyRound, CreditCard, ShieldCheck, Loader2 } from 'lucide-react';
+import { Copy, Check, KeyRound, CreditCard, ShieldCheck, Loader2, ShieldOff, RefreshCw, Activity } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
@@ -453,15 +453,19 @@ export function TransactionsPage() {
   const { formatMoney } = useApp();
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
   const [transfers, setTransfers] = useState<Array<Record<string, unknown>>>([]);
+  const [walletTransactions, setWalletTransactions] = useState<Array<Record<string, unknown>>>([]);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    void apiFetch<{ payments: typeof payments; transfers: typeof transfers }>(
-      '/api/panel/funds/transactions'
-    )
+    void apiFetch<{
+      payments: typeof payments;
+      transfers: typeof transfers;
+      walletTransactions?: typeof walletTransactions;
+    }>('/api/panel/funds/transactions')
       .then((res) => {
         setPayments(res.payments);
         setTransfers(res.transfers);
+        setWalletTransactions(res.walletTransactions || []);
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Unable to load transactions.');
@@ -476,7 +480,59 @@ export function TransactionsPage() {
           {error}
         </div>
       )}
+
+      {walletTransactions.length > 0 && (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+          <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+            <h2 className="font-semibold text-sm">Wallet Ledger</h2>
+            <span className="text-[11px] font-mono tabular-nums text-slate-400">
+              {walletTransactions.length} entries
+            </span>
+          </div>
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th className="p-3">Type</th>
+                <th className="p-3">Amount</th>
+                <th className="p-3">Before &rarr; After</th>
+                <th className="p-3">Note</th>
+                <th className="p-3">Date</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {walletTransactions.map((tx) => {
+                const amt = Number(tx.amount || 0);
+                return (
+                  <tr key={String(tx.id)}>
+                    <td className="p-3 font-mono text-slate-200">{String(tx.type)}</td>
+                    <td
+                      className={`p-3 font-mono tabular-nums font-semibold ${
+                        amt >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                      }`}
+                    >
+                      {amt >= 0 ? '+' : ''}
+                      {formatMoney(amt, 4)}
+                    </td>
+                    <td className="p-3 font-mono tabular-nums text-slate-400">
+                      {formatMoney(Number(tx.balance_before || 0), 2)} &rarr;{' '}
+                      {formatMoney(Number(tx.balance_after || 0), 2)}
+                    </td>
+                    <td className="p-3 text-slate-300">{String(tx.note || '-')}</td>
+                    <td className="p-3 font-mono tabular-nums text-slate-400">
+                      {String(tx.created_at).slice(0, 16)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <div className="rounded-2xl border border-slate-800 bg-slate-900/60 overflow-x-auto">
+        <div className="px-4 py-3 border-b border-slate-800">
+          <h2 className="font-semibold text-sm">Deposit Requests & Gateways</h2>
+        </div>
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-800 text-slate-400">
             <tr>
@@ -493,14 +549,14 @@ export function TransactionsPage() {
           <tbody className="divide-y divide-slate-800/70">
             {payments.map((p) => (
               <tr key={String(p.id)}>
-                <td className="p-3 font-mono">#{String(p.id)}</td>
+                <td className="p-3 font-mono tabular-nums">#{String(p.id)}</td>
                 <td className="p-3">{String(p.method_name)}</td>
-                <td className="p-3">{formatMoney(Number(p.amount))}</td>
-                <td className="p-3 text-emerald-300">+{formatMoney(Number(p.bonus_amount))}</td>
-                <td className="p-3 font-semibold">{formatMoney(Number(p.total_credited))}</td>
+                <td className="p-3 font-mono tabular-nums">{formatMoney(Number(p.amount))}</td>
+                <td className="p-3 font-mono tabular-nums text-emerald-300">+{formatMoney(Number(p.bonus_amount))}</td>
+                <td className="p-3 font-mono tabular-nums font-semibold">{formatMoney(Number(p.total_credited))}</td>
                 <td className="p-3 font-mono">{String(p.transaction_ref)}</td>
                 <td className="p-3"><StatusBadge status={String(p.status)} /></td>
-                <td className="p-3 text-slate-400">{String(p.created_at).slice(0, 16)}</td>
+                <td className="p-3 font-mono tabular-nums text-slate-400">{String(p.created_at).slice(0, 16)}</td>
               </tr>
             ))}
             {payments.length === 0 && (
@@ -516,7 +572,7 @@ export function TransactionsPage() {
           {transfers.map((t) => (
             <div key={String(t.id)} className="text-xs flex justify-between border-t border-slate-800 pt-2">
               <span>{String(t.sender_username)} &rarr; {String(t.receiver_username)}</span>
-              <span className="font-semibold">{formatMoney(Number(t.amount))}</span>
+              <span className="font-mono tabular-nums font-semibold">{formatMoney(Number(t.amount))}</span>
             </div>
           ))}
         </div>
@@ -921,6 +977,32 @@ export function ChildPanelsPage() {
   );
 }
 
+interface ApiKeySummaryResponse {
+  key: {
+    id: number;
+    label: string;
+    key_prefix: string;
+    status: string;
+    last_used_at: string | null;
+    created_at: string;
+    revoked_at?: string | null;
+  } | null;
+  stats: {
+    total_calls: number;
+    error_calls: number;
+  };
+  logs: Array<{
+    id: number;
+    action: string;
+    http_status: number;
+    ip_address: string;
+    duration_ms: number;
+    outcome: string;
+    error_message: string;
+    created_at: string;
+  }>;
+}
+
 export function AccountPage() {
   const { user, currencies, setActiveCurrencyCode, refreshAll } = useApp();
   const [firstName, setFirstName] = useState(user?.first_name || '');
@@ -930,6 +1012,24 @@ export function AccountPage() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [apiSummary, setApiSummary] = useState<ApiKeySummaryResponse | null>(null);
+  const [revealedKey, setRevealedKey] = useState('');
+  const [copiedNewKey, setCopiedNewKey] = useState(false);
+  const [keyBusy, setKeyBusy] = useState(false);
+
+  async function loadApiSummary() {
+    try {
+      const res = await apiFetch<ApiKeySummaryResponse>('/api/panel/api-keys');
+      setApiSummary(res);
+    } catch {
+      // ignore initial summary failure
+    }
+  }
+
+  useEffect(() => {
+    void loadApiSummary();
+  }, []);
 
   useEffect(() => {
     if (!user) return;
@@ -968,20 +1068,50 @@ export function AccountPage() {
     }
   }
 
-  async function rotateKey() {
+  async function generateOrRotateKey() {
     setMsg(null);
+    setKeyBusy(true);
     try {
-      await apiFetch('/api/panel/account/rotate-key', { method: 'POST' });
-      await refreshAll();
-      setMsg({ ok: true, text: 'API v2 key rotated.' });
+      const res = await apiFetch<{ api_key: string; prefix: string }>('/api/panel/api-keys/generate', {
+        method: 'POST',
+        body: JSON.stringify({ label: 'Primary API Key' }),
+      });
+      setRevealedKey(res.api_key);
+      setCopiedNewKey(false);
+      await Promise.all([refreshAll(), loadApiSummary()]);
+      setMsg({
+        ok: true,
+        text: 'New API v2 key generated. Copy and store it now — it will not be shown in full again.',
+      });
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to rotate key.' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to generate key.' });
+    } finally {
+      setKeyBusy(false);
     }
   }
 
+  async function revokeActiveKey() {
+    setMsg(null);
+    setKeyBusy(true);
+    try {
+      await apiFetch('/api/panel/api-keys/revoke', { method: 'POST' });
+      setRevealedKey('');
+      await Promise.all([refreshAll(), loadApiSummary()]);
+      setMsg({ ok: true, text: 'Active API v2 key revoked. All existing integrations using it are now blocked.' });
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to revoke key.' });
+    } finally {
+      setKeyBusy(false);
+    }
+  }
+
+  const keyMeta = apiSummary?.key;
+  const keyStatus = keyMeta?.status || user?.api_key_status || 'none';
+  const keyPrefix = keyMeta?.key_prefix || user?.api_key_prefix || 'Not generated';
+
   return (
-    <div className="max-w-2xl space-y-6">
-      <h1 className="text-2xl font-bold">Account Settings</h1>
+    <div className="max-w-4xl space-y-6">
+      <h1 className="text-2xl font-bold">Account & API Key Console</h1>
       {msg && (
         <div
           className={`rounded-xl border p-3 text-xs ${
@@ -994,19 +1124,139 @@ export function AccountPage() {
         </div>
       )}
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-xs text-slate-400">API v2 Key</div>
-            <div className="font-mono text-xs text-emerald-300 mt-1 break-all">{user?.api_key}</div>
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-100">Reseller API v2 Key</span>
+              <span
+                className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                  keyStatus === 'active'
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                {keyStatus === 'active' ? 'Active' : keyStatus === 'revoked' ? 'Revoked' : 'Unissued'}
+              </span>
+            </div>
+            <div className="font-mono text-xs text-cyan-300">{keyPrefix}</div>
+            <div className="text-[11px] text-slate-400 font-mono tabular-nums flex flex-wrap gap-x-4 gap-y-1 pt-1">
+              <span>
+                Last used: {keyMeta?.last_used_at ? keyMeta.last_used_at.slice(0, 19).replace('T', ' ') : 'Never'}
+              </span>
+              <span>Total calls: {apiSummary?.stats.total_calls ?? 0}</span>
+              <span>Errors: {apiSummary?.stats.error_calls ?? 0}</span>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={rotateKey}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 px-3 py-2 text-xs hover:bg-slate-800 shrink-0"
-          >
-            <KeyRound className="h-3.5 w-3.5" /> Rotate Key
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={keyBusy}
+              onClick={() => void generateOrRotateKey()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {keyStatus === 'active' ? 'Regenerate Key' : 'Generate Key'}
+            </button>
+            {keyStatus === 'active' && (
+              <button
+                type="button"
+                disabled={keyBusy}
+                onClick={() => void revokeActiveKey()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <ShieldOff className="h-3.5 w-3.5" /> Revoke Key
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadApiSummary()}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:bg-slate-800 shrink-0"
+              title="Refresh API Usage Logs"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {revealedKey && (
+          <div className="rounded-xl border border-emerald-500/40 bg-slate-950 p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-emerald-300">
+                One-Time Secret Key (Copy Now — Hashed on Server)
+              </span>
+              <button
+                type="button"
+                onClick={() => setRevealedKey('')}
+                className="text-slate-400 hover:text-slate-200 text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2">
+              <code className="font-mono text-xs text-emerald-300 break-all">{revealedKey}</code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(revealedKey);
+                  setCopiedNewKey(true);
+                  setTimeout(() => setCopiedNewKey(false), 1800);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                {copiedNewKey ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedNewKey ? 'Copied' : 'Copy Key'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="border-t border-slate-800 pt-3 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-slate-200">
+              <Activity className="h-3.5 w-3.5 text-cyan-400" /> Recent API Request Logs
+            </span>
+            <span className="text-[11px] text-slate-500">Latest 50 requests</span>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-slate-950/70 overflow-x-auto max-h-60">
+            <table className="w-full text-left text-[11px]">
+              <thead className="border-b border-slate-800 text-slate-400">
+                <tr>
+                  <th className="p-2.5">Action</th>
+                  <th className="p-2.5">Status</th>
+                  <th className="p-2.5">Outcome</th>
+                  <th className="p-2.5 text-right">Latency</th>
+                  <th className="p-2.5">IP</th>
+                  <th className="p-2.5">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
+                {(apiSummary?.logs || []).map((log) => (
+                  <tr key={log.id}>
+                    <td className="p-2.5 text-cyan-300">{log.action}</td>
+                    <td className={`p-2.5 ${log.http_status >= 400 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                      {log.http_status}
+                    </td>
+                    <td className="p-2.5 text-slate-300">
+                      {log.outcome}
+                      {log.error_message ? ` (${log.error_message.slice(0, 40)})` : ''}
+                    </td>
+                    <td className="p-2.5 text-right text-slate-400">{log.duration_ms}ms</td>
+                    <td className="p-2.5 text-slate-500">{log.ip_address || '-'}</td>
+                    <td className="p-2.5 text-slate-500">{String(log.created_at).slice(0, 19).replace('T', ' ')}</td>
+                  </tr>
+                ))}
+                {(apiSummary?.logs || []).length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="p-4 text-center text-slate-500 font-sans">
+                      No API v2 requests recorded yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 

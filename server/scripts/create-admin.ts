@@ -38,7 +38,7 @@ async function main() {
         username, email, password_hash, first_name, last_name, role, permissions_json,
         status, balance, api_key, currency_code, referral_code, email_verified
       ) VALUES (?, ?, ?, 'Super', 'Admin', 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1)`,
-      [username, email, hashPassword(password), generateApiKey(), generateReferralCode(username)]
+      [username, email, hashPassword(password), `hashed:${generateApiKey()}`, generateReferralCode(username)]
     );
     console.log(`Created superadmin user "${username}" (${email}).`);
   }

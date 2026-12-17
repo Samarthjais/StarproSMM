@@ -19,7 +19,9 @@ import {
 import {
   createSqliteBackup,
   getPostgresDiagnostics,
+  getPostgresSecretsStatus,
   testPostgresConnection,
+  verifyDatabaseSchema,
 } from '../db/client.js';
 import { nowSqlStr, offsetDaysSqlStr } from '../db/adapter.js';
 import { logActivity, logGuard } from '../services/audit.js';
@@ -27,10 +29,16 @@ import { getSettingsMap, setSetting } from '../services/settings.js';
 import {
   assertResolvedSafeProviderUrl,
   callSmmProvider,
+  detectProviderAdapter,
   fetchProviderServices,
   normalizeProviderPackageType,
+  type ProviderApiVersion,
 } from '../services/providerClient.js';
-import { dispatchOrderToProvider, syncProviderOrders } from '../services/orderService.js';
+import {
+  dispatchOrderToProvider,
+  refundOrderAtomically,
+  syncProviderOrders,
+} from '../services/orderService.js';
 import { isCleanEmailAddress, sendMail } from '../services/mail.js';
 import { config } from '../config.js';
 import { toSafeUser, type DbUserRow } from '../services/userMapper.js';
@@ -38,15 +46,21 @@ import {
   getSupabaseStatus,
   syncPasswordToSupabase,
   syncSignupToSupabase,
+  testSupabaseConnection,
 } from '../services/supabaseClient.js';
 import { parseNonNegativeInt, parsePositiveIntId } from '../utils/validation.js';
-import { runDueProviderAutoSyncs, syncSingleProvider } from '../services/providerSyncService.js';
+import {
+  computeRetailRate,
+  runDueProviderAutoSyncs,
+  syncSingleProvider,
+} from '../services/providerSyncService.js';
 import {
   creditPendingPayment,
   mergeGatewayConfig,
   sanitizeMethodForAdmin,
   type PaymentMethodRow,
 } from '../services/paymentGatewayService.js';
+import { recordWalletTransaction } from '../services/walletLedger.js';
 
 const ALLOWED_STAFF_PERMISSION_SET = new Set<string>(ADMIN_PERMISSIONS);
 
@@ -147,8 +161,14 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
     database: {
       dialect: req.db.dialect,
       supabase_configured: supabaseStatus.configured,
+      supabase_auth_sync_enabled: supabaseStatus.auth_sync_enabled,
+      supabase_project_id: supabaseStatus.project_id,
       supabase_host: supabaseStatus.project_host,
+      supabase_has_publishable_key: supabaseStatus.has_publishable_key,
+      supabase_has_service_role: supabaseStatus.has_service_role,
+      supabase_jwks_configured: supabaseStatus.jwks_configured,
       supabase_linked_users: Number(linkedRow?.c || 0),
+      secrets: getPostgresSecretsStatus(),
       pg: getPostgresDiagnostics(),
     },
     dailySeries: dailySeries.map((d) => ({
@@ -164,6 +184,21 @@ adminRouter.post('/database/test', requirePermission('reports'), async (_req, re
   res.json(result);
 });
 
+adminRouter.get('/database/verify', requirePermission('reports'), async (req, res) => {
+  const result = await verifyDatabaseSchema(req.db);
+  res.json(result);
+});
+
+adminRouter.post('/database/verify', requirePermission('reports'), async (req, res) => {
+  const result = await verifyDatabaseSchema(req.db);
+  res.json(result);
+});
+
+adminRouter.post('/supabase/test', requirePermission('reports'), async (_req, res) => {
+  const result = await testSupabaseConnection();
+  res.json(result);
+});
+
 // 2. Users Management
 adminRouter.get('/users', requirePermission('users'), async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
@@ -175,7 +210,7 @@ adminRouter.get('/users', requirePermission('users'), async (req, res) => {
   }
   sql += ' ORDER BY id DESC LIMIT 200';
   const rows = await req.db.query<DbUserRow>(sql, params);
-  res.json({ users: rows.map(toSafeUser) });
+  res.json({ users: rows.map((u) => toSafeUser(u)) });
 });
 
 const createUserSchema = z.object({
@@ -246,7 +281,7 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
       d.role,
       JSON.stringify(normalizedPermissions),
       d.balance,
-      generateApiKey(),
+      `hashed:${generateApiKey()}`,
       referralCode,
       null,
     ]
@@ -446,18 +481,31 @@ adminRouter.post('/users/:id/balance', requirePermission('users'), async (req, r
         [targetId]
       );
       if (!target) throw new Error('User not found.');
+      const beforeBal = Number(target.balance);
       const delta = type === 'debit' ? -amount : amount;
-      const next = Number((Number(target.balance) + delta).toFixed(4));
+      const next = Number((beforeBal + delta).toFixed(4));
       if (next < 0) throw new Error('Resulting balance cannot be negative.');
 
       await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [next, targetId]);
+      let refPaymentId: number | null = null;
       if (type === 'credit') {
-        await tx.execute(
+        const payIns = await tx.execute(
           `INSERT INTO payments (user_id, method_id, amount, bonus_amount, fee_amount, total_credited, transaction_ref, proof_note, status, ip_address)
            VALUES (?, NULL, ?, 0, 0, ?, ?, ?, 'completed', ?)`,
           [targetId, amount, amount, `ADMIN-${Date.now()}`, normalizedNote, getClientIp(req)]
         );
+        refPaymentId = payIns.lastInsertRowid;
       }
+      await recordWalletTransaction(tx, {
+        userId: targetId,
+        type: type === 'debit' ? 'admin_debit' : 'admin_credit',
+        amount: delta,
+        balanceBefore: beforeBal,
+        balanceAfter: next,
+        referenceType: refPaymentId ? 'payment' : 'admin',
+        referenceId: refPaymentId ?? actor.id,
+        note: normalizedNote,
+      });
       await logActivity(
         tx,
         actor.id,
@@ -613,6 +661,11 @@ const serviceSchema = z.object({
   package_type: z.enum(['default', 'package', 'custom_comments', 'subscriptions']).default('default'),
   rate_per_1000: z.coerce.number().min(0),
   provider_rate: z.coerce.number().min(0).optional().default(0),
+  margin_type: z.enum(['percentage', 'fixed']).optional().default('percentage'),
+  markup_pct: z.coerce.number().min(0).max(5000).optional().default(0),
+  fixed_margin: z.coerce.number().min(0).max(100000).optional().default(0),
+  custom_price_locked: z.boolean().optional().default(false),
+  sync_price: z.boolean().optional().default(true),
   min_qty: z.coerce.number().int().min(1),
   max_qty: z.coerce.number().int().min(1),
   dripfeed_enabled: z.boolean().optional().default(false),
@@ -651,8 +704,9 @@ adminRouter.post('/services', requirePermission('services'), async (req, res) =>
     `INSERT INTO services (
       category_id, provider_id, provider_service_id, name, description, package_type,
       rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-      cancel_enabled, speed_badge, is_featured, sort_order, is_active
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      cancel_enabled, speed_badge, is_featured, sort_order, is_active,
+      sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       d.category_id,
       d.provider_id ?? null,
@@ -671,8 +725,25 @@ adminRouter.post('/services', requirePermission('services'), async (req, res) =>
       d.is_featured ? 1 : 0,
       d.sort_order,
       d.is_active ? 1 : 0,
+      d.sync_price ? 1 : 0,
+      d.markup_pct,
+      d.margin_type,
+      d.fixed_margin,
+      d.custom_price_locked ? 1 : 0,
     ]
   );
+
+  if (d.provider_id && d.provider_service_id) {
+    const now = nowSqlStr();
+    await req.db.execute(
+      `INSERT INTO provider_service_mappings (
+         provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+       ) VALUES (?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+      [d.provider_id, d.provider_service_id, ins.lastInsertRowid, d.provider_rate, now, now]
+    );
+  }
+
   await logActivity(req.db, req.user!.id, 'service_created', `Service #${ins.lastInsertRowid}: ${d.name}`, getClientIp(req));
   res.status(201).json({ id: ins.lastInsertRowid });
 });
@@ -683,10 +754,13 @@ adminRouter.put('/services/:id', requirePermission('services'), async (req, res)
     res.status(400).json({ error: 'Invalid service ID.' });
     return;
   }
-  const existing = await req.db.queryOne<{ min_qty: number; max_qty: number }>(
-    'SELECT min_qty, max_qty FROM services WHERE id = ?',
-    [id]
-  );
+  const existing = await req.db.queryOne<{
+    min_qty: number;
+    max_qty: number;
+    provider_id: number | null;
+    provider_service_id: string | null;
+    provider_rate: number;
+  }>('SELECT min_qty, max_qty, provider_id, provider_service_id, provider_rate FROM services WHERE id = ?', [id]);
   if (!existing) {
     res.status(404).json({ error: 'Service not found.' });
     return;
@@ -735,7 +809,12 @@ adminRouter.put('/services/:id', requirePermission('services'), async (req, res)
        speed_badge = COALESCE(?, speed_badge),
        is_featured = COALESCE(?, is_featured),
        sort_order = COALESCE(?, sort_order),
-       is_active = COALESCE(?, is_active)
+       is_active = COALESCE(?, is_active),
+       sync_price = COALESCE(?, sync_price),
+       markup_pct = COALESCE(?, markup_pct),
+       margin_type = COALESCE(?, margin_type),
+       fixed_margin = COALESCE(?, fixed_margin),
+       custom_price_locked = COALESCE(?, custom_price_locked)
      WHERE id = ?`,
     [
       d.category_id ?? null,
@@ -755,9 +834,33 @@ adminRouter.put('/services/:id', requirePermission('services'), async (req, res)
       d.is_featured !== undefined ? (d.is_featured ? 1 : 0) : null,
       d.sort_order ?? null,
       d.is_active !== undefined ? (d.is_active ? 1 : 0) : null,
+      d.sync_price !== undefined ? (d.sync_price ? 1 : 0) : null,
+      d.markup_pct ?? null,
+      d.margin_type ?? null,
+      d.fixed_margin ?? null,
+      d.custom_price_locked !== undefined ? (d.custom_price_locked ? 1 : 0) : null,
       id,
     ]
   );
+
+  const nextProviderId = d.provider_id !== undefined ? d.provider_id : existing.provider_id;
+  const nextProviderSvcId =
+    d.provider_service_id !== undefined ? d.provider_service_id : existing.provider_service_id;
+  if (nextProviderId && nextProviderSvcId) {
+    const now = nowSqlStr();
+    await req.db.execute(
+      `INSERT INTO provider_service_mappings (
+         provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+       ) VALUES (?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+      [nextProviderId, nextProviderSvcId, id, d.provider_rate ?? existing.provider_rate ?? 0, now, now]
+    );
+    await req.db.execute(
+      'UPDATE provider_service_mappings SET service_id = ?, updated_at = ? WHERE provider_id = ? AND provider_service_id = ?',
+      [id, now, nextProviderId, nextProviderSvcId]
+    );
+  }
+
   res.json({ ok: true });
 });
 
@@ -778,11 +881,19 @@ adminRouter.delete('/services/:id', requirePermission('services'), async (req, r
 });
 
 // 4. External Providers
+const ALLOWED_API_VERSIONS = new Set<ProviderApiVersion>(['auto', 'v2_form', 'v2_json', 'v1_legacy']);
+
+function parseApiVersion(raw: unknown, fallback: ProviderApiVersion = 'auto'): ProviderApiVersion {
+  const s = String(raw || '').trim() as ProviderApiVersion;
+  return ALLOWED_API_VERSIONS.has(s) ? s : fallback;
+}
+
 adminRouter.get('/providers', requirePermission('providers'), async (req, res) => {
   const providers = await req.db.query(
-    `SELECT p.id, p.name, p.api_url, p.balance, p.currency, p.status, p.last_sync_at, p.created_at,
-            p.auto_sync_enabled, p.sync_interval_minutes, p.auto_disable_missing, p.auto_import_new,
-            p.default_markup_pct, p.last_service_sync_at, p.last_order_sync_at, p.last_sync_error,
+    `SELECT p.id, p.name, p.api_url, p.api_version, p.detected_format, p.balance, p.currency, p.status,
+            p.last_sync_at, p.created_at, p.auto_sync_enabled, p.sync_interval_minutes,
+            p.auto_disable_missing, p.auto_import_new, p.default_markup_pct,
+            p.last_service_sync_at, p.last_order_sync_at, p.last_sync_error,
             (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id) as service_count,
             (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id AND s.is_active = 1) as active_service_count
      FROM providers p
@@ -807,6 +918,7 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
   const name = String(req.body?.name || '').trim().slice(0, 120);
   const apiUrl = String(req.body?.api_url || '').trim().slice(0, 500);
   const apiKey = String(req.body?.api_key || '').trim().slice(0, 500);
+  const apiVersion = parseApiVersion(req.body?.api_version, 'auto');
   const autoSyncEnabled = req.body?.auto_sync_enabled !== undefined ? Boolean(req.body.auto_sync_enabled) : true;
   const syncIntervalMinutes = Math.min(1440, Math.max(1, Math.floor(Number(req.body?.sync_interval_minutes || 15))));
   const autoDisableMissing = req.body?.auto_disable_missing !== undefined ? Boolean(req.body.auto_disable_missing) : true;
@@ -826,16 +938,18 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
 
   let balance = 0;
   let currency = 'USD';
+  let detectedFormat = apiVersion === 'auto' ? '' : apiVersion;
   let lastSyncAt: string | null = null;
   let connectionNote = '';
   try {
-    const check = await callSmmProvider(apiUrl, apiKey, { action: 'balance' });
-    if (check.balance !== undefined && Number.isFinite(Number(check.balance))) {
-      balance = Number(check.balance);
-      currency = String(check.currency || 'USD').slice(0, 12);
+    const detected = await detectProviderAdapter(apiUrl, apiKey, apiVersion);
+    detectedFormat = detected.adapter;
+    if (detected.balanceData.balance !== undefined && Number.isFinite(Number(detected.balanceData.balance))) {
+      balance = Number(detected.balanceData.balance);
+      currency = String(detected.balanceData.currency || 'USD').slice(0, 12);
       lastSyncAt = nowSqlStr();
-    } else if (check.error) {
-      connectionNote = String(check.error);
+    } else if (detected.balanceData.error) {
+      connectionNote = String(detected.balanceData.error);
     }
   } catch (err) {
     connectionNote = err instanceof Error ? err.message : 'Initial balance check failed.';
@@ -843,13 +957,15 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
 
   const ins = await req.db.execute(
     `INSERT INTO providers (
-      name, api_url, api_key_enc, balance, currency, status, last_sync_at,
+      name, api_url, api_key_enc, api_version, detected_format, balance, currency, status, last_sync_at,
       auto_sync_enabled, sync_interval_minutes, auto_disable_missing, auto_import_new, default_markup_pct
-    ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
     [
       name,
       apiUrl,
       encryptSecret(apiKey),
+      apiVersion,
+      detectedFormat,
       balance,
       currency,
       lastSyncAt,
@@ -879,6 +995,8 @@ adminRouter.post('/providers', requirePermission('providers'), async (req, res) 
     id: providerId,
     balance,
     currency,
+    api_version: apiVersion,
+    detected_format: detectedFormat,
     imported_services: importedInitial,
     warning: connectionNote || undefined,
   });
@@ -894,6 +1012,8 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
     id: number;
     name: string;
     api_url: string;
+    api_version: ProviderApiVersion;
+    detected_format: string;
     status: string;
     auto_sync_enabled: number;
     sync_interval_minutes: number;
@@ -901,7 +1021,7 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
     auto_import_new: number;
     default_markup_pct: number;
   }>(
-    'SELECT id, name, api_url, status, auto_sync_enabled, sync_interval_minutes, auto_disable_missing, auto_import_new, default_markup_pct FROM providers WHERE id = ?',
+    'SELECT id, name, api_url, api_version, detected_format, status, auto_sync_enabled, sync_interval_minutes, auto_disable_missing, auto_import_new, default_markup_pct FROM providers WHERE id = ?',
     [id]
   );
   if (!existing) {
@@ -912,6 +1032,17 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
   const name = (req.body?.name !== undefined ? String(req.body.name).trim() : existing.name).slice(0, 120);
   const apiUrl = (req.body?.api_url !== undefined ? String(req.body.api_url).trim() : existing.api_url).slice(0, 500);
   const apiKey = req.body?.api_key !== undefined ? String(req.body.api_key).trim().slice(0, 500) : '';
+  const apiVersion =
+    req.body?.api_version !== undefined
+      ? parseApiVersion(req.body.api_version, existing.api_version || 'auto')
+      : existing.api_version || 'auto';
+  const nextDetectedFormat =
+    apiVersion !== existing.api_version || apiUrl !== existing.api_url || Boolean(apiKey)
+      ? apiVersion === 'auto'
+        ? ''
+        : apiVersion
+      : existing.detected_format || '';
+
   const status =
     req.body?.status === 'active' || req.body?.status === 'inactive'
       ? req.body.status
@@ -952,7 +1083,7 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
   if (apiKey) {
     await req.db.execute(
       `UPDATE providers SET
-         name = ?, api_url = ?, api_key_enc = ?, status = ?,
+         name = ?, api_url = ?, api_key_enc = ?, api_version = ?, detected_format = ?, status = ?,
          auto_sync_enabled = ?, sync_interval_minutes = ?, auto_disable_missing = ?,
          auto_import_new = ?, default_markup_pct = ?, last_sync_error = ''
        WHERE id = ?`,
@@ -960,6 +1091,8 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
         name,
         apiUrl,
         encryptSecret(apiKey),
+        apiVersion,
+        nextDetectedFormat,
         status,
         autoSyncEnabled ? 1 : 0,
         syncIntervalMinutes,
@@ -972,13 +1105,15 @@ adminRouter.put('/providers/:id', requirePermission('providers'), async (req, re
   } else {
     await req.db.execute(
       `UPDATE providers SET
-         name = ?, api_url = ?, status = ?,
+         name = ?, api_url = ?, api_version = ?, detected_format = ?, status = ?,
          auto_sync_enabled = ?, sync_interval_minutes = ?, auto_disable_missing = ?,
          auto_import_new = ?, default_markup_pct = ?
        WHERE id = ?`,
       [
         name,
         apiUrl,
+        apiVersion,
+        nextDetectedFormat,
         status,
         autoSyncEnabled ? 1 : 0,
         syncIntervalMinutes,
@@ -1009,10 +1144,12 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
     res.status(400).json({ error: 'Invalid provider ID.' });
     return;
   }
-  const p = await req.db.queryOne<{ id: number; api_url: string; api_key_enc: string }>(
-    'SELECT id, api_url, api_key_enc FROM providers WHERE id = ?',
-    [id]
-  );
+  const p = await req.db.queryOne<{
+    id: number;
+    api_url: string;
+    api_key_enc: string;
+    api_version: ProviderApiVersion;
+  }>('SELECT id, api_url, api_key_enc, api_version FROM providers WHERE id = ?', [id]);
   if (!p) {
     res.status(404).json({ error: 'Provider not found.' });
     return;
@@ -1023,21 +1160,56 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
     return;
   }
   try {
-    const data = await callSmmProvider(p.api_url, apiKey, { action: 'balance' });
+    const detected = await detectProviderAdapter(p.api_url, apiKey, p.api_version || 'auto');
+    const data = detected.balanceData;
     if (data.error) {
       res.status(502).json({ error: String(data.error) });
       return;
     }
-    if (data.balance !== undefined && Number.isFinite(Number(data.balance))) {
+    const nextBalance =
+      data.balance !== undefined && Number.isFinite(Number(data.balance))
+        ? Number(data.balance)
+        : undefined;
+    const nextCurrency = String(data.currency || 'USD').slice(0, 12);
+    if (nextBalance !== undefined) {
       await req.db.execute(
-        'UPDATE providers SET balance = ?, currency = ?, last_sync_at = ? WHERE id = ?',
-        [Number(data.balance), String(data.currency || 'USD').slice(0, 12), nowSqlStr(), p.id]
+        "UPDATE providers SET balance = ?, currency = ?, detected_format = ?, last_sync_at = ?, last_sync_error = '' WHERE id = ?",
+        [nextBalance, nextCurrency, detected.adapter, nowSqlStr(), p.id]
+      );
+    } else {
+      await req.db.execute(
+        "UPDATE providers SET detected_format = ?, last_sync_error = '' WHERE id = ?",
+        [detected.adapter, p.id]
       );
     }
-    res.json(data);
+    res.json({
+      ok: true,
+      ...data,
+      detected_format: detected.adapter,
+    });
   } catch (err) {
-    res.status(502).json({ error: err instanceof Error ? err.message : 'Provider connection failed.' });
+    const msg = err instanceof Error ? err.message : 'Provider connection failed.';
+    await req.db.execute('UPDATE providers SET last_sync_error = ? WHERE id = ?', [msg.slice(0, 400), p.id]);
+    res.status(502).json({ error: msg });
   }
+});
+
+adminRouter.get('/providers/:id/mappings', requirePermission('providers'), async (req, res) => {
+  const providerId = parsePositiveIntId(req.params.id);
+  if (!providerId) {
+    res.status(400).json({ error: 'Invalid provider ID.' });
+    return;
+  }
+  const mappings = await req.db.query(
+    `SELECT m.*, s.name as service_name, s.rate_per_1000, s.provider_rate, s.margin_type,
+            s.markup_pct, s.fixed_margin, s.custom_price_locked, s.sync_price, s.is_active
+     FROM provider_service_mappings m
+     JOIN services s ON s.id = m.service_id
+     WHERE m.provider_id = ?
+     ORDER BY m.id DESC`,
+    [providerId]
+  );
+  res.json({ mappings });
 });
 
 adminRouter.get('/providers/:id/remote-services', requirePermission('providers'), async (req, res) => {
@@ -1046,10 +1218,13 @@ adminRouter.get('/providers/:id/remote-services', requirePermission('providers')
     res.status(400).json({ error: 'Invalid provider ID.' });
     return;
   }
-  const p = await req.db.queryOne<{ id: number; api_url: string; api_key_enc: string }>(
-    'SELECT id, api_url, api_key_enc FROM providers WHERE id = ?',
-    [providerId]
-  );
+  const p = await req.db.queryOne<{
+    id: number;
+    api_url: string;
+    api_key_enc: string;
+    api_version: ProviderApiVersion;
+    detected_format: string;
+  }>('SELECT id, api_url, api_key_enc, api_version, detected_format FROM providers WHERE id = ?', [providerId]);
   if (!p) {
     res.status(404).json({ error: 'Provider not found.' });
     return;
@@ -1060,7 +1235,8 @@ adminRouter.get('/providers/:id/remote-services', requirePermission('providers')
     return;
   }
   try {
-    const services = await fetchProviderServices(p.api_url, apiKey);
+    const effectiveVersion = (p.detected_format || p.api_version || 'auto') as ProviderApiVersion;
+    const services = await fetchProviderServices(p.api_url, apiKey, effectiveVersion);
     const existingRows = await req.db.query<{ provider_service_id: string }>(
       'SELECT provider_service_id FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
       [providerId]
@@ -1073,10 +1249,14 @@ adminRouter.get('/providers/:id/remote-services', requirePermission('providers')
 });
 
 const importServicesSchema = z.object({
+  margin_type: z.enum(['percentage', 'fixed']).optional().default('percentage'),
   markup_pct: z.coerce.number().min(0).max(5000).optional().default(25),
+  fixed_margin: z.coerce.number().min(0).max(100000).optional().default(0),
+  custom_price_locked: z.boolean().optional().default(false),
   target_category_id: z.union([z.literal('auto'), z.coerce.number().int().positive()]).optional().default('auto'),
   sync_price: z.boolean().optional().default(true),
   update_existing: z.boolean().optional().default(false),
+  import_all: z.boolean().optional().default(false),
   services: z
     .array(
       z.object({
@@ -1093,8 +1273,9 @@ const importServicesSchema = z.object({
         description: z.string().max(2000).optional().default(''),
       })
     )
-    .min(1)
-    .max(2000),
+    .max(5000)
+    .optional()
+    .default([]),
 });
 
 adminRouter.post('/providers/:id/import-services', requirePermission('providers'), async (req, res) => {
@@ -1103,10 +1284,14 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
     res.status(400).json({ error: 'Invalid provider ID.' });
     return;
   }
-  const p = await req.db.queryOne<{ id: number; name: string }>(
-    'SELECT id, name FROM providers WHERE id = ?',
-    [providerId]
-  );
+  const p = await req.db.queryOne<{
+    id: number;
+    name: string;
+    api_url: string;
+    api_key_enc: string;
+    api_version: ProviderApiVersion;
+    detected_format: string;
+  }>('SELECT id, name, api_url, api_key_enc, api_version, detected_format FROM providers WHERE id = ?', [providerId]);
   if (!p) {
     res.status(404).json({ error: 'Provider not found.' });
     return;
@@ -1118,7 +1303,39 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
     return;
   }
 
-  const { markup_pct, target_category_id, sync_price, update_existing, services } = parsed.data;
+  const {
+    margin_type,
+    markup_pct,
+    fixed_margin,
+    custom_price_locked,
+    target_category_id,
+    sync_price,
+    update_existing,
+    import_all,
+  } = parsed.data;
+
+  let servicesToImport = parsed.data.services;
+  if (import_all && servicesToImport.length === 0) {
+    const apiKey = decryptSecret(p.api_key_enc);
+    if (!apiKey) {
+      res.status(400).json({ error: 'Provider API key could not be decrypted.' });
+      return;
+    }
+    try {
+      const effectiveVersion = (p.detected_format || p.api_version || 'auto') as ProviderApiVersion;
+      servicesToImport = await fetchProviderServices(p.api_url, apiKey, effectiveVersion);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to fetch remote services.' });
+      return;
+    }
+  }
+
+  if (servicesToImport.length === 0) {
+    res.status(400).json({ error: 'Select at least one service to import.' });
+    return;
+  }
+
+  const now = nowSqlStr();
   const result = await req.db.transaction(async (tx) => {
     const existingCats = await tx.query<{ id: number; name: string }>('SELECT id, name FROM categories');
     const catByLowerName = new Map<string, number>();
@@ -1126,13 +1343,25 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
       catByLowerName.set(c.name.trim().toLowerCase(), Number(c.id));
     }
 
-    const existingSvcs = await tx.query<{ id: number; provider_service_id: string }>(
-      'SELECT id, provider_service_id FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+    const existingSvcs = await tx.query<{
+      id: number;
+      provider_service_id: string;
+      custom_price_locked: number;
+      rate_per_1000: number;
+    }>(
+      'SELECT id, provider_service_id, custom_price_locked, rate_per_1000 FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
       [providerId]
     );
-    const svcByRemoteId = new Map<string, number>();
+    const svcByRemoteId = new Map<
+      string,
+      { id: number; custom_price_locked: boolean; rate_per_1000: number }
+    >();
     for (const s of existingSvcs) {
-      svcByRemoteId.set(String(s.provider_service_id), Number(s.id));
+      svcByRemoteId.set(String(s.provider_service_id), {
+        id: Number(s.id),
+        custom_price_locked: Number(s.custom_price_locked) === 1,
+        rate_per_1000: Number(s.rate_per_1000),
+      });
     }
 
     let imported = 0;
@@ -1140,7 +1369,7 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
     let skipped = 0;
     let categoriesCreated = 0;
 
-    for (const item of services) {
+    for (const item of servicesToImport) {
       const remoteId = String(item.service).trim();
       if (!remoteId) continue;
 
@@ -1165,30 +1394,38 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
       }
 
       const providerRate = Number(Number(item.rate).toFixed(4));
-      const retailRate = Number((providerRate * (1 + markup_pct / 100)).toFixed(4));
+      const retailRate = computeRetailRate({
+        providerRate,
+        marginType: margin_type,
+        markupPct: markup_pct,
+        fixedMargin: fixed_margin,
+      });
       const minQty = Math.max(1, Math.floor(item.min));
       const maxQty = Math.max(minQty, Math.floor(item.max));
       const pkgType = normalizeProviderPackageType(item.type);
 
-      const existingId = svcByRemoteId.get(remoteId);
-      if (existingId) {
+      const existingSvc = svcByRemoteId.get(remoteId);
+      if (existingSvc) {
         if (!update_existing) {
           skipped++;
           continue;
         }
+        const effectiveRate = existingSvc.custom_price_locked
+          ? existingSvc.rate_per_1000
+          : retailRate;
         await tx.execute(
           `UPDATE services SET
              category_id = ?, name = ?, description = ?, package_type = ?,
              rate_per_1000 = ?, provider_rate = ?, min_qty = ?, max_qty = ?,
              dripfeed_enabled = ?, refill_enabled = ?, cancel_enabled = ?,
-             sync_price = ?, markup_pct = ?, is_active = 1
+             sync_price = ?, markup_pct = ?, margin_type = ?, fixed_margin = ?, is_active = 1
            WHERE id = ?`,
           [
             categoryId,
             item.name.trim(),
             item.description || '',
             pkgType,
-            retailRate,
+            effectiveRate,
             providerRate,
             minQty,
             maxQty,
@@ -1197,8 +1434,23 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
             item.cancel ? 1 : 0,
             sync_price ? 1 : 0,
             markup_pct,
-            existingId,
+            margin_type,
+            fixed_margin,
+            existingSvc.id,
           ]
+        );
+        await tx.execute(
+          `INSERT INTO provider_service_mappings (
+             provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+           ) VALUES (?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+          [providerId, remoteId, existingSvc.id, providerRate, now, now]
+        );
+        await tx.execute(
+          `UPDATE provider_service_mappings
+           SET service_id = ?, last_remote_rate = ?, is_available = 1, last_seen_at = ?, updated_at = ?
+           WHERE provider_id = ? AND provider_service_id = ?`,
+          [existingSvc.id, providerRate, now, now, providerId, remoteId]
         );
         updated++;
       } else {
@@ -1206,8 +1458,9 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
           `INSERT INTO services (
             category_id, provider_id, provider_service_id, name, description, package_type,
             rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-            cancel_enabled, speed_badge, is_featured, sort_order, is_active, sync_price, markup_pct
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, ?, ?)`,
+            cancel_enabled, speed_badge, is_featured, sort_order, is_active,
+            sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, ?, ?, ?, ?, ?)`,
           [
             categoryId,
             providerId,
@@ -1224,14 +1477,29 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
             item.cancel ? 1 : 0,
             sync_price ? 1 : 0,
             markup_pct,
+            margin_type,
+            fixed_margin,
+            custom_price_locked ? 1 : 0,
           ]
         );
-        svcByRemoteId.set(remoteId, insSvc.lastInsertRowid);
+        const newId = insSvc.lastInsertRowid;
+        await tx.execute(
+          `INSERT INTO provider_service_mappings (
+             provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+           ) VALUES (?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+          [providerId, remoteId, newId, providerRate, now, now]
+        );
+        svcByRemoteId.set(remoteId, {
+          id: newId,
+          custom_price_locked,
+          rate_per_1000: retailRate,
+        });
         imported++;
       }
     }
 
-    await tx.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
+    await tx.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [now, providerId]);
     await logActivity(
       tx,
       req.user!.id,
@@ -1325,6 +1593,73 @@ adminRouter.post('/orders/:id/resend', requirePermission('orders'), async (req, 
     getClientIp(req)
   );
   res.json(result);
+});
+
+adminRouter.post('/orders/:id/reconcile', requirePermission('orders'), async (req, res) => {
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
+  const order = await req.db.queryOne<{
+    id: number;
+    user_id: number;
+    status: string;
+    dispatch_state: string;
+    provider_id: number | null;
+    provider_order_id: string | null;
+  }>('SELECT id, user_id, status, dispatch_state, provider_id, provider_order_id FROM orders WHERE id = ?', [orderId]);
+  if (!order) {
+    res.status(404).json({ error: 'Order not found.' });
+    return;
+  }
+
+  const resolution = String(req.body?.resolution || 'retry').trim();
+  if (resolution === 'refund') {
+    const refunded = await refundOrderAtomically(
+      req.db,
+      orderId,
+      String(req.body?.note || 'Admin reconciled failed provider dispatch'),
+      req.user!.id,
+      getClientIp(req)
+    );
+    res.json({ ok: true, resolution: 'refund', refunded_amount: refunded.refunded });
+    return;
+  }
+
+  if (resolution === 'link_provider') {
+    const remoteOrderId = String(req.body?.provider_order_id || '').trim().slice(0, 80);
+    if (!remoteOrderId) {
+      res.status(400).json({ error: 'provider_order_id is required to link an external order.' });
+      return;
+    }
+    await req.db.execute(
+      "UPDATE orders SET provider_order_id = ?, status = 'processing', dispatch_state = 'submitted', error_message = '', updated_at = ? WHERE id = ?",
+      [remoteOrderId, nowSqlStr(), orderId]
+    );
+    const syncRes = await syncProviderOrders(req.db, { orderId });
+    await logActivity(
+      req.db,
+      req.user!.id,
+      'admin_order_reconciled',
+      `Linked order #${orderId} -> provider order #${remoteOrderId}`,
+      getClientIp(req)
+    );
+    res.json({ ok: true, resolution: 'link_provider', sync: syncRes });
+    return;
+  }
+
+  if (order.provider_order_id) {
+    const syncRes = await syncProviderOrders(req.db, { orderId });
+    res.json({ ok: true, resolution: 'sync', sync: syncRes });
+    return;
+  }
+
+  const dispatch = await dispatchOrderToProvider(req.db, orderId, {
+    allowAutoRefundOnExplicitError: Boolean(req.body?.auto_refund_on_error),
+    ipAddress: getClientIp(req),
+  });
+  res.status(dispatch.ok ? 200 : 502).json(dispatch);
 });
 adminRouter.get('/orders', requirePermission('orders'), async (req, res) => {
   const status = String(req.query.status || 'all');
@@ -1430,11 +1765,23 @@ adminRouter.put('/orders/:id', requirePermission('orders'), async (req, res) => 
           [order.user_id]
         );
         if (u) {
+          const beforeBal = Number(u.balance);
+          const afterBal = Number((beforeBal + deltaRefund).toFixed(4));
           await tx.execute('UPDATE users SET balance = ?, spent = ? WHERE id = ?', [
-            Number((Number(u.balance) + deltaRefund).toFixed(4)),
+            afterBal,
             Math.max(0, Number((Number(u.spent) - deltaRefund).toFixed(4))),
             order.user_id,
           ]);
+          await recordWalletTransaction(tx, {
+            userId: order.user_id,
+            type: 'order_refund',
+            amount: deltaRefund,
+            balanceBefore: beforeBal,
+            balanceAfter: afterBal,
+            referenceType: 'order',
+            referenceId: orderId,
+            note: `Order #${orderId} updated to ${nextStatus}`,
+          });
         }
       }
 
@@ -1489,6 +1836,8 @@ adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
   }
 
   let note: string | null = req.body?.note ?? null;
+  let providerTaskId: string | null = null;
+  let providerStatus: string | null = null;
   if (status === 'approved' || status === 'completed') {
     const task = await req.db.queryOne<{
       id: number;
@@ -1504,17 +1853,33 @@ adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
       [taskId]
     );
     if (task?.provider_id && task.provider_order_id) {
-      const provider = await req.db.queryOne<{ api_url: string; api_key_enc: string; status: string }>(
-        "SELECT api_url, api_key_enc, status FROM providers WHERE id = ? AND status = 'active'",
+      const provider = await req.db.queryOne<{
+        api_url: string;
+        api_key_enc: string;
+        api_version: ProviderApiVersion;
+        detected_format: string;
+        status: string;
+      }>(
+        "SELECT api_url, api_key_enc, api_version, detected_format, status FROM providers WHERE id = ? AND status = 'active'",
         [task.provider_id]
       );
       const apiKey = provider ? decryptSecret(provider.api_key_enc) : '';
       if (provider && apiKey) {
         try {
-          const resp = await callSmmProvider(provider.api_url, apiKey, {
-            action: task.task_type,
-            order: task.provider_order_id,
-          });
+          const effectiveVersion = (provider.detected_format || provider.api_version || 'auto') as ProviderApiVersion;
+          const resp = await callSmmProvider(
+            provider.api_url,
+            apiKey,
+            { action: task.task_type, order: task.provider_order_id },
+            effectiveVersion
+          );
+          const remoteId = resp[task.task_type] ?? resp.id;
+          if (remoteId !== undefined && remoteId !== null) {
+            providerTaskId = String(remoteId).slice(0, 100);
+          }
+          if (typeof resp.status === 'string') {
+            providerStatus = resp.status.slice(0, 60);
+          }
           note = note || `Provider ${task.task_type}: ${JSON.stringify(resp)}`;
         } catch (err) {
           note = note || `Provider ${task.task_type} error: ${err instanceof Error ? err.message : 'Failed'}`;
@@ -1524,8 +1889,14 @@ adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
   }
 
   await req.db.execute(
-    'UPDATE order_tasks SET status = ?, note = COALESCE(?, note), updated_at = ? WHERE id = ?',
-    [status, note, nowSqlStr(), taskId]
+    `UPDATE order_tasks
+     SET status = ?,
+         note = COALESCE(?, note),
+         provider_task_id = COALESCE(?, provider_task_id),
+         provider_status = COALESCE(?, provider_status),
+         updated_at = ?
+     WHERE id = ?`,
+    [status, note, providerTaskId, providerStatus, nowSqlStr(), taskId]
   );
   res.json({ ok: true, note });
 });

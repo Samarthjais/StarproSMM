@@ -46,7 +46,14 @@ export function attachDbAndSession(db: DbClient) {
               session.user_id,
             ]);
             if (userRow && userRow.status === 'active') {
-              req.user = toSafeUser(userRow);
+              const keyRow = await db.queryOne<{ key_prefix: string; status: 'active' | 'revoked' }>(
+                'SELECT key_prefix, status FROM api_keys WHERE user_id = ? ORDER BY id DESC LIMIT 1',
+                [userRow.id]
+              );
+              req.user = toSafeUser(
+                userRow,
+                keyRow ? { prefix: keyRow.key_prefix, status: keyRow.status } : undefined
+              );
               req.sessionId = session.id;
             }
           }

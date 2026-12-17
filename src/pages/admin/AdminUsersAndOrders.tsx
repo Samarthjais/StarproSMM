@@ -9,6 +9,8 @@ import {
   CheckSquare,
   Square,
   X,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { StatusBadge } from '@/components/StatusBadge';
@@ -320,6 +322,10 @@ export function AdminServicesTab() {
     provider_id: '',
     provider_service_id: '',
     provider_rate: '0',
+    margin_type: 'percentage' as 'percentage' | 'fixed',
+    markup_pct: '25',
+    fixed_margin: '0',
+    custom_price_locked: false,
     name: '',
     description: '',
     package_type: 'default',
@@ -330,6 +336,16 @@ export function AdminServicesTab() {
     refill_enabled: true,
     cancel_enabled: true,
   });
+  const [editSvc, setEditSvc] = useState<{
+    id: number;
+    name: string;
+    rate_per_1000: string;
+    margin_type: 'percentage' | 'fixed';
+    markup_pct: string;
+    fixed_margin: string;
+    custom_price_locked: boolean;
+    sync_price: boolean;
+  } | null>(null);
 
   async function load() {
     try {
@@ -377,6 +393,8 @@ export function AdminServicesTab() {
           provider_id: svcForm.provider_id ? Number(svcForm.provider_id) : null,
           provider_service_id: svcForm.provider_service_id.trim() || null,
           provider_rate: Number(svcForm.provider_rate || 0),
+          markup_pct: Number(svcForm.markup_pct || 0),
+          fixed_margin: Number(svcForm.fixed_margin || 0),
           rate_per_1000: Number(svcForm.rate_per_1000),
           min_qty: Number(svcForm.min_qty),
           max_qty: Number(svcForm.max_qty),
@@ -387,6 +405,43 @@ export function AdminServicesTab() {
       await load();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to create service.' });
+    }
+  }
+
+  async function saveServicePricing(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editSvc) return;
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/admin/services/${editSvc.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          rate_per_1000: Number(editSvc.rate_per_1000),
+          margin_type: editSvc.margin_type,
+          markup_pct: Number(editSvc.markup_pct || 0),
+          fixed_margin: Number(editSvc.fixed_margin || 0),
+          custom_price_locked: editSvc.custom_price_locked,
+          sync_price: editSvc.sync_price,
+        }),
+      });
+      setFeedback({ ok: true, text: `Service #${editSvc.id} pricing updated.` });
+      setEditSvc(null);
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to update pricing.' });
+    }
+  }
+
+  async function togglePriceLock(id: number, locked: boolean) {
+    setFeedback(null);
+    try {
+      await apiFetch(`/api/admin/services/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ custom_price_locked: !locked }),
+      });
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to toggle price lock.' });
     }
   }
 
@@ -526,6 +581,45 @@ export function AdminServicesTab() {
             />
           </div>
           <input placeholder="Description" value={svcForm.description} onChange={(e) => setSvcForm({ ...svcForm, description: e.target.value })} className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2" />
+          <div className="flex flex-wrap items-center gap-3">
+            <select
+              value={svcForm.margin_type}
+              onChange={(e) => setSvcForm({ ...svcForm, margin_type: e.target.value as 'percentage' | 'fixed' })}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+            >
+              <option value="percentage">Markup %</option>
+              <option value="fixed">Fixed Margin ($)</option>
+            </select>
+            {svcForm.margin_type === 'fixed' ? (
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="Fixed +$"
+                value={svcForm.fixed_margin}
+                onChange={(e) => setSvcForm({ ...svcForm, fixed_margin: e.target.value })}
+                className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              />
+            ) : (
+              <input
+                type="number"
+                step="1"
+                min="0"
+                placeholder="Markup %"
+                value={svcForm.markup_pct}
+                onChange={(e) => setSvcForm({ ...svcForm, markup_pct: e.target.value })}
+                className="w-28 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+              />
+            )}
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={svcForm.custom_price_locked}
+                onChange={(e) => setSvcForm({ ...svcForm, custom_price_locked: e.target.checked })}
+              />
+              Lock Custom Price
+            </label>
+          </div>
           <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.dripfeed_enabled} onChange={(e) => setSvcForm({ ...svcForm, dripfeed_enabled: e.target.checked })} /> Drip-feed</label>
             <label className="flex items-center gap-1.5"><input type="checkbox" checked={svcForm.refill_enabled} onChange={(e) => setSvcForm({ ...svcForm, refill_enabled: e.target.checked })} /> Refill</label>
@@ -534,6 +628,88 @@ export function AdminServicesTab() {
           <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">Create Service</button>
         </form>
       </div>
+
+      {editSvc && (
+        <form onSubmit={saveServicePricing} className="rounded-2xl border border-indigo-500/40 bg-slate-900/90 p-4 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-sm">Edit Pricing — #{editSvc.id} {editSvc.name}</span>
+            <button type="button" onClick={() => setEditSvc(null)} className="text-slate-400 hover:text-white">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="grid sm:grid-cols-4 gap-2">
+            <div>
+              <label className="block text-slate-400 mb-1">Selling Rate / 1K ($)</label>
+              <input
+                type="number"
+                step="0.0001"
+                min="0"
+                required
+                value={editSvc.rate_per_1000}
+                onChange={(e) => setEditSvc({ ...editSvc, rate_per_1000: e.target.value })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Margin Mode</label>
+              <select
+                value={editSvc.margin_type}
+                onChange={(e) => setEditSvc({ ...editSvc, margin_type: e.target.value as 'percentage' | 'fixed' })}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+              >
+                <option value="percentage">Percentage (%)</option>
+                <option value="fixed">Fixed (+$)</option>
+              </select>
+            </div>
+            {editSvc.margin_type === 'fixed' ? (
+              <div>
+                <label className="block text-slate-400 mb-1">Fixed Margin ($)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={editSvc.fixed_margin}
+                  onChange={(e) => setEditSvc({ ...editSvc, fixed_margin: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-slate-400 mb-1">Markup %</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={editSvc.markup_pct}
+                  onChange={(e) => setEditSvc({ ...editSvc, markup_pct: e.target.value })}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono"
+                />
+              </div>
+            )}
+            <div className="flex flex-col justify-end gap-1.5">
+              <label className="inline-flex items-center gap-1.5 text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={editSvc.custom_price_locked}
+                  onChange={(e) => setEditSvc({ ...editSvc, custom_price_locked: e.target.checked })}
+                />
+                Lock Custom Selling Price
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={editSvc.sync_price}
+                  onChange={(e) => setEditSvc({ ...editSvc, sync_price: e.target.checked })}
+                />
+                Sync Price When Unlocked
+              </label>
+            </div>
+          </div>
+          <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white">
+            Save Pricing Settings
+          </button>
+        </form>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
@@ -597,7 +773,13 @@ export function AdminServicesTab() {
                       <span className="text-cyan-300 font-medium">{String(s.provider_name)}</span>
                       <div className="text-[11px] font-mono text-slate-400">
                         Remote #{String(s.provider_service_id || '-')} •{' '}
-                        {Number(s.sync_price) === 1 ? `Auto (+${Number(s.markup_pct || 0)}%)` : 'Fixed price'}
+                        {Number(s.custom_price_locked) === 1
+                          ? 'Price Locked'
+                          : Number(s.sync_price) === 1
+                          ? s.margin_type === 'fixed'
+                            ? `Fixed +$${Number(s.fixed_margin || 0).toFixed(2)}`
+                            : `Auto (+${Number(s.markup_pct || 0)}%)`
+                          : 'Manual price'}
                       </div>
                     </div>
                   ) : (
@@ -622,9 +804,40 @@ export function AdminServicesTab() {
                   </button>
                 </td>
                 <td className="p-3 text-right">
-                  <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-400 hover:text-rose-300">
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="inline-flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void togglePriceLock(Number(s.id), Number(s.custom_price_locked) === 1)}
+                      title={Number(s.custom_price_locked) === 1 ? 'Unlock Selling Price' : 'Lock Selling Price'}
+                      className={`${
+                        Number(s.custom_price_locked) === 1 ? 'text-amber-300' : 'text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      {Number(s.custom_price_locked) === 1 ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditSvc({
+                          id: Number(s.id),
+                          name: String(s.name),
+                          rate_per_1000: String(s.rate_per_1000),
+                          margin_type: s.margin_type === 'fixed' ? 'fixed' : 'percentage',
+                          markup_pct: String(s.markup_pct ?? 25),
+                          fixed_margin: String(s.fixed_margin ?? 0),
+                          custom_price_locked: Number(s.custom_price_locked) === 1,
+                          sync_price: Number(s.sync_price ?? 1) === 1,
+                        })
+                      }
+                      title="Edit Service Pricing"
+                      className="text-slate-400 hover:text-cyan-300"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-400 hover:text-rose-300">
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}
@@ -664,6 +877,7 @@ export function AdminProvidersTab() {
     name: '',
     api_url: '',
     api_key: '',
+    api_version: 'auto',
     auto_sync_enabled: true,
     sync_interval_minutes: '15',
     default_markup_pct: '25',
@@ -675,6 +889,7 @@ export function AdminProvidersTab() {
     name: string;
     api_url: string;
     api_key: string;
+    api_version: string;
     status: string;
     auto_sync_enabled: boolean;
     sync_interval_minutes: string;
@@ -694,7 +909,10 @@ export function AdminProvidersTab() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [remoteSearch, setRemoteSearch] = useState('');
   const [remoteCategory, setRemoteCategory] = useState('all');
+  const [marginType, setMarginType] = useState<'percentage' | 'fixed'>('percentage');
   const [markupPct, setMarkupPct] = useState('25');
+  const [fixedMargin, setFixedMargin] = useState('0.50');
+  const [lockCustomPrices, setLockCustomPrices] = useState(false);
   const [targetCategory, setTargetCategory] = useState<string>('auto');
   const [syncPrice, setSyncPrice] = useState(true);
   const [updateExisting, setUpdateExisting] = useState(false);
@@ -736,6 +954,7 @@ export function AdminProvidersTab() {
           name: form.name,
           api_url: form.api_url,
           api_key: form.api_key,
+          api_version: form.api_version,
           auto_sync_enabled: form.auto_sync_enabled,
           sync_interval_minutes: Number(form.sync_interval_minutes || 15),
           default_markup_pct: Number(form.default_markup_pct || 25),
@@ -747,6 +966,7 @@ export function AdminProvidersTab() {
         name: '',
         api_url: '',
         api_key: '',
+        api_version: 'auto',
         auto_sync_enabled: true,
         sync_interval_minutes: '15',
         default_markup_pct: '25',
@@ -780,6 +1000,7 @@ export function AdminProvidersTab() {
           name: editing.name,
           api_url: editing.api_url,
           api_key: editing.api_key || undefined,
+          api_version: editing.api_version,
           status: editing.status,
           auto_sync_enabled: editing.auto_sync_enabled,
           sync_interval_minutes: Number(editing.sync_interval_minutes || 15),
@@ -953,13 +1174,14 @@ export function AdminProvidersTab() {
     setSelectedIds(next);
   }
 
-  async function importSelectedServices() {
-    if (!browseProvider || selectedIds.size === 0) return;
+  async function importServices(importAll = false) {
+    if (!browseProvider) return;
+    if (!importAll && selectedIds.size === 0) return;
     setImporting(true);
     setError('');
     setMsg('');
     try {
-      const chosen = remoteServices.filter((s) => selectedIds.has(s.service));
+      const chosen = importAll ? [] : remoteServices.filter((s) => selectedIds.has(s.service));
       const res = await apiFetch<{
         imported: number;
         updated: number;
@@ -968,10 +1190,14 @@ export function AdminProvidersTab() {
       }>(`/api/admin/providers/${browseProvider.id}/import-services`, {
         method: 'POST',
         body: JSON.stringify({
+          margin_type: marginType,
           markup_pct: Number(markupPct || 0),
+          fixed_margin: Number(fixedMargin || 0),
+          custom_price_locked: lockCustomPrices,
           target_category_id: targetCategory === 'auto' ? 'auto' : Number(targetCategory),
           sync_price: syncPrice,
           update_existing: updateExisting,
+          import_all: importAll,
           services: chosen,
         }),
       });
@@ -979,7 +1205,7 @@ export function AdminProvidersTab() {
         `Import complete: ${res.imported} added, ${res.updated} updated, ${res.skipped} skipped (${res.categories_created} new categories created).`
       );
       const nextImported = new Set(importedIds);
-      for (const s of chosen) nextImported.add(s.service);
+      for (const s of importAll ? remoteServices : chosen) nextImported.add(s.service);
       setImportedIds(nextImported);
       setSelectedIds(new Set());
       await load();
@@ -1022,7 +1248,7 @@ export function AdminProvidersTab() {
         onSubmit={addProvider}
         className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 text-xs"
       >
-        <div className="grid sm:grid-cols-4 gap-2">
+        <div className="grid sm:grid-cols-5 gap-2">
           <input
             required
             placeholder="Provider Name (e.g. JustAnotherPanel)"
@@ -1046,6 +1272,16 @@ export function AdminProvidersTab() {
             onChange={(e) => setForm({ ...form, api_key: e.target.value })}
             className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
           />
+          <select
+            value={form.api_version}
+            onChange={(e) => setForm({ ...form, api_version: e.target.value })}
+            className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+          >
+            <option value="auto">Auto-Detect API</option>
+            <option value="v2_form">API v2 (Form)</option>
+            <option value="v2_json">API v2 (JSON)</option>
+            <option value="v1_legacy">Legacy v1</option>
+          </select>
           <button type="submit" className="rounded-xl brand-btn px-4 py-2 font-semibold text-white whitespace-nowrap shrink-0">
             Connect Provider
           </button>
@@ -1112,7 +1348,7 @@ export function AdminProvidersTab() {
               <X className="h-4 w-4" />
             </button>
           </div>
-          <div className="grid sm:grid-cols-4 gap-2">
+          <div className="grid sm:grid-cols-5 gap-2">
             <input
               required
               value={editing.name}
@@ -1135,6 +1371,16 @@ export function AdminProvidersTab() {
               placeholder="New API Key (leave blank to keep)"
               className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
             />
+            <select
+              value={editing.api_version}
+              onChange={(e) => setEditing({ ...editing, api_version: e.target.value })}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            >
+              <option value="auto">Auto-Detect API</option>
+              <option value="v2_form">API v2 (Form)</option>
+              <option value="v2_json">API v2 (JSON)</option>
+              <option value="v1_legacy">Legacy v1</option>
+            </select>
             <select
               value={editing.status}
               onChange={(e) => setEditing({ ...editing, status: e.target.value })}
@@ -1233,7 +1479,12 @@ export function AdminProvidersTab() {
                       </div>
                     )}
                   </td>
-                  <td className="p-3 font-mono text-cyan-300 max-w-[200px] truncate">{String(p.api_url)}</td>
+                  <td className="p-3 max-w-[220px]">
+                    <div className="font-mono text-cyan-300 truncate">{String(p.api_url)}</div>
+                    <div className="text-[11px] font-mono text-slate-400">
+                      Adapter: {String(p.detected_format || p.api_version || 'auto')}
+                    </div>
+                  </td>
                   <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-300">
                     {Number(p.balance || 0).toFixed(2)} {String(p.currency || 'USD')}
                   </td>
@@ -1294,6 +1545,7 @@ export function AdminProvidersTab() {
                             name,
                             api_url: String(p.api_url),
                             api_key: '',
+                            api_version: String(p.api_version || 'auto'),
                             status: String(p.status || 'active'),
                             auto_sync_enabled: p.auto_sync_enabled !== undefined ? Boolean(p.auto_sync_enabled) : true,
                             sync_interval_minutes: String(p.sync_interval_minutes || 15),
@@ -1363,7 +1615,7 @@ export function AdminProvidersTab() {
             </button>
           </div>
 
-          <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-2">
             <input
               placeholder="Search ID, name, category..."
               value={remoteSearch}
@@ -1382,17 +1634,39 @@ export function AdminProvidersTab() {
                 </option>
               ))}
             </select>
-            <div className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
-              <span className="text-slate-400 whitespace-nowrap">Markup %</span>
-              <input
-                type="number"
-                min="0"
-                step="1"
-                value={markupPct}
-                onChange={(e) => setMarkupPct(e.target.value)}
-                className="w-full bg-transparent text-white focus:outline-none"
-              />
-            </div>
+            <select
+              value={marginType}
+              onChange={(e) => setMarginType(e.target.value as 'percentage' | 'fixed')}
+              className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2"
+            >
+              <option value="percentage">Markup %</option>
+              <option value="fixed">Fixed Margin ($)</option>
+            </select>
+            {marginType === 'fixed' ? (
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <span className="text-slate-400 whitespace-nowrap">+$</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={fixedMargin}
+                  onChange={(e) => setFixedMargin(e.target.value)}
+                  className="w-full bg-transparent text-white focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5">
+                <span className="text-slate-400 whitespace-nowrap">Markup %</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={markupPct}
+                  onChange={(e) => setMarkupPct(e.target.value)}
+                  className="w-full bg-transparent text-white focus:outline-none"
+                />
+              </div>
+            )}
             <select
               value={targetCategory}
               onChange={(e) => setTargetCategory(e.target.value)}
@@ -1405,14 +1679,24 @@ export function AdminProvidersTab() {
                 </option>
               ))}
             </select>
-            <button
-              type="button"
-              disabled={importing || selectedIds.size === 0}
-              onClick={() => void importSelectedServices()}
-              className="rounded-xl brand-btn px-3 py-2 font-semibold text-white disabled:opacity-50"
-            >
-              {importing ? 'Importing...' : `Import Selected (${selectedIds.size})`}
-            </button>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                disabled={importing || selectedIds.size === 0}
+                onClick={() => void importServices(false)}
+                className="flex-1 rounded-xl brand-btn px-2.5 py-2 font-semibold text-white disabled:opacity-50 whitespace-nowrap"
+              >
+                {importing ? 'Importing...' : `Import (${selectedIds.size})`}
+              </button>
+              <button
+                type="button"
+                disabled={importing || remoteServices.length === 0}
+                onClick={() => void importServices(true)}
+                className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 font-semibold text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap"
+              >
+                Import All
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-y border-slate-800 py-2">
@@ -1435,10 +1719,18 @@ export function AdminProvidersTab() {
               <label className="inline-flex items-center gap-1.5 text-slate-300">
                 <input
                   type="checkbox"
+                  checked={lockCustomPrices}
+                  onChange={(e) => setLockCustomPrices(e.target.checked)}
+                />
+                Lock imported retail prices
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-slate-300">
+                <input
+                  type="checkbox"
                   checked={updateExisting}
                   onChange={(e) => setUpdateExisting(e.target.checked)}
                 />
-                Update already-imported services
+                Update unlocked existing services
               </label>
             </div>
           </div>
@@ -1459,7 +1751,10 @@ export function AdminProvidersTab() {
                 {filteredRemote.slice(0, 300).map((s) => {
                   const checked = selectedIds.has(s.service);
                   const already = importedIds.has(s.service);
-                  const previewPrice = s.rate * (1 + Number(markupPct || 0) / 100);
+                  const previewPrice =
+                    marginType === 'fixed'
+                      ? s.rate + Number(fixedMargin || 0)
+                      : s.rate * (1 + Number(markupPct || 0) / 100);
                   return (
                     <tr
                       key={s.service}
@@ -1635,6 +1930,29 @@ export function AdminOrdersTab() {
     }
   }
 
+  async function reconcileOrder(id: number, resolution: 'refund' | 'retry') {
+    setMsg(null);
+    try {
+      const res = await apiFetch<{ resolution?: string; refunded_amount?: number; providerOrderId?: string }>(
+        `/api/admin/orders/${id}/reconcile`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ resolution }),
+        }
+      );
+      setMsg({
+        ok: true,
+        text:
+          resolution === 'refund'
+            ? `Order #${id} reconciled & refunded ($${Number(res.refunded_amount || 0).toFixed(4)}).`
+            : `Order #${id} retried (Remote #${res.providerOrderId || 'pending'}).`,
+      });
+      await load();
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Reconciliation failed.' });
+    }
+  }
+
   async function setTaskStatus(id: number, nextStatus: string) {
     setMsg(null);
     try {
@@ -1735,13 +2053,27 @@ export function AdminOrdersTab() {
                         </button>
                       </div>
                     ) : hasProvider ? (
-                      <button
-                        type="button"
-                        onClick={() => void resendOrder(orderId)}
-                        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300 hover:bg-amber-500/20"
-                      >
-                        <Send className="h-2.5 w-2.5" /> Resend
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {o.dispatch_state === 'pending_reconciliation' && (
+                          <>
+                            <span className="text-[10px] text-amber-300 block w-full">Needs reconciliation</span>
+                            <button
+                              type="button"
+                              onClick={() => void reconcileOrder(orderId, 'refund')}
+                              className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                            >
+                              Refund
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void resendOrder(orderId)}
+                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-300 hover:bg-amber-500/20"
+                        >
+                          <Send className="h-2.5 w-2.5" /> Resend
+                        </button>
+                      </div>
                     ) : (
                       <span className="text-slate-500">Manual</span>
                     )}

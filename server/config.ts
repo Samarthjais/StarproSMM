@@ -3,7 +3,14 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-dotenv.config();
+const isTestRuntime =
+  process.env.NODE_ENV === 'test' ||
+  Boolean(process.env.NODE_TEST_CONTEXT) ||
+  process.argv.some((arg) => arg === '--test' || arg.endsWith('.test.ts'));
+
+if (!isTestRuntime) {
+  dotenv.config();
+}
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -23,6 +30,35 @@ function resolveSecret(envName: string, fallbackSeed: string): string {
 }
 
 const isVercel = Boolean(process.env.VERCEL);
+
+const rawSupabaseUrl = (
+  process.env.SUPABASE_URL ||
+  process.env.VITE_SUPABASE_URL ||
+  ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+const rawSupabaseProjectId = (
+  process.env.SUPABASE_PROJECT_ID ||
+  process.env.VITE_SUPABASE_PROJECT_ID ||
+  ''
+).trim();
+
+const derivedSupabaseProjectId =
+  rawSupabaseProjectId ||
+  (() => {
+    if (!rawSupabaseUrl) return '';
+    try {
+      const host = new URL(rawSupabaseUrl).hostname;
+      return host.endsWith('.supabase.co') ? host.split('.')[0] : '';
+    } catch {
+      return '';
+    }
+  })();
+
+const effectiveSupabaseUrl =
+  rawSupabaseUrl || (derivedSupabaseProjectId ? `https://${derivedSupabaseProjectId}.supabase.co` : '');
 
 export const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -44,12 +80,15 @@ export const config = {
   encryptionKey: resolveSecret('ENCRYPTION_KEY', 'starprosmm-dev-encryption-key'),
   cookieSecure: process.env.COOKIE_SECURE === 'true',
   sessionTtlHours: Math.max(1, Number(process.env.SESSION_TTL_HOURS || 168)),
-  supabaseAuthSyncEnabled: process.env.SUPABASE_AUTH_SYNC_ENABLED === 'true',
-  supabaseUrl: (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+  supabaseAuthSyncEnabled:
+    !isTestRuntime && process.env.SUPABASE_AUTH_SYNC_ENABLED === 'true',
+  supabaseProjectId: derivedSupabaseProjectId,
+  supabaseUrl: effectiveSupabaseUrl,
   supabasePublishableKey: (
     process.env.SUPABASE_PUBLISHABLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
     ''
   ).trim(),
   supabaseSecretKey: (
@@ -64,9 +103,7 @@ export const config = {
   ).trim(),
   supabaseJwksUrl: (
     process.env.SUPABASE_JWKS_URL ||
-    ((process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim()
-      ? `${(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json`
-      : '')
+    (effectiveSupabaseUrl ? `${effectiveSupabaseUrl}/auth/v1/.well-known/jwks.json` : '')
   ).trim(),
   cronSecret: (process.env.CRON_SECRET || '').trim(),
   providerSyncPollMs: Math.max(15_000, Number(process.env.PROVIDER_SYNC_POLL_MS || 60_000)),

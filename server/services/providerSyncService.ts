@@ -1,7 +1,11 @@
 import type { DbClient } from '../db/adapter.js';
 import { nowSqlStr } from '../db/adapter.js';
 import { decryptSecret } from '../utils/crypto.js';
-import { callSmmProvider, fetchProviderServices } from './providerClient.js';
+import {
+  callSmmProvider,
+  fetchProviderServices,
+  type ProviderApiVersion,
+} from './providerClient.js';
 import { syncProviderOrders } from './orderService.js';
 
 export interface ProviderRow {
@@ -9,6 +13,8 @@ export interface ProviderRow {
   name: string;
   api_url: string;
   api_key_enc: string;
+  api_version: ProviderApiVersion;
+  detected_format: string;
   balance: number;
   currency: string;
   status: string;
@@ -62,6 +68,18 @@ function parseSqlUtcMs(ts: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export function computeRetailRate(params: {
+  providerRate: number;
+  marginType: 'percentage' | 'fixed';
+  markupPct: number;
+  fixedMargin: number;
+}): number {
+  if (params.marginType === 'fixed') {
+    return Number(Math.max(0, params.providerRate + params.fixedMargin).toFixed(4));
+  }
+  return Number(Math.max(0, params.providerRate * (1 + params.markupPct / 100)).toFixed(4));
+}
+
 export async function syncSingleProvider(
   db: DbClient,
   providerId: number,
@@ -106,19 +124,26 @@ export async function syncSingleProvider(
       throw new Error(msg);
     }
 
+    const effectiveVersion = (p.detected_format || p.api_version || 'auto') as ProviderApiVersion;
+
     let nextBalance = Number(p.balance || 0);
     let nextCurrency = p.currency || 'USD';
     try {
-      const balResp = await callSmmProvider(p.api_url, apiKey, { action: 'balance' });
+      const balResp = await callSmmProvider(
+        p.api_url,
+        apiKey,
+        { action: 'balance' },
+        effectiveVersion
+      );
       if (balResp.balance !== undefined && Number.isFinite(Number(balResp.balance))) {
         nextBalance = Number(balResp.balance);
         nextCurrency = String(balResp.currency || nextCurrency || 'USD').slice(0, 12);
       }
     } catch {
-      // Balance endpoint failure shouldn't block catalog sync if services endpoint succeeds
+      // Balance failure shouldn't block catalog sync if services endpoint responds
     }
 
-    const remoteList = await fetchProviderServices(p.api_url, apiKey);
+    const remoteList = await fetchProviderServices(p.api_url, apiKey, effectiveVersion);
     const remoteMap = new Map(remoteList.map((s) => [s.service, s]));
     const overrideMarkup =
       options.overrideMarkup !== undefined ? options.overrideMarkup : null;
@@ -129,6 +154,7 @@ export async function syncSingleProvider(
     const defaultMarkup = Number(p.default_markup_pct ?? 25);
 
     const txSummary = await db.transaction(async (tx) => {
+      const now = nowSqlStr();
       const localServices = await tx.query<{
         id: number;
         provider_service_id: string;
@@ -136,10 +162,16 @@ export async function syncSingleProvider(
         description: string;
         sync_price: number;
         markup_pct: number;
+        margin_type: string;
+        fixed_margin: number;
+        custom_price_locked: number;
         rate_per_1000: number;
         is_active: number;
       }>(
-        'SELECT id, provider_service_id, name, description, sync_price, markup_pct, rate_per_1000, is_active FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+        `SELECT id, provider_service_id, name, description, sync_price, markup_pct,
+                margin_type, fixed_margin, custom_price_locked, rate_per_1000, is_active
+         FROM services
+         WHERE provider_id = ? AND provider_service_id IS NOT NULL`,
         [providerId]
       );
 
@@ -157,6 +189,10 @@ export async function syncSingleProvider(
 
         if (!remote) {
           missingRemote++;
+          await tx.execute(
+            'UPDATE provider_service_mappings SET is_available = 0, updated_at = ? WHERE provider_id = ? AND provider_service_id = ?',
+            [now, providerId, remoteId]
+          );
           if (autoDisableMissing && Number(local.is_active) === 1) {
             await tx.execute('UPDATE services SET is_active = 0 WHERE id = ?', [local.id]);
             disabled++;
@@ -164,12 +200,23 @@ export async function syncSingleProvider(
           continue;
         }
 
+        const isPriceLocked = Number(local.custom_price_locked) === 1;
+        const marginType = local.margin_type === 'fixed' ? 'fixed' : 'percentage';
         const effectiveMarkup =
           overrideMarkup !== null ? overrideMarkup : Number(local.markup_pct ?? defaultMarkup);
-        const nextRetailRate =
-          Number(local.sync_price) === 1 || overrideMarkup !== null
-            ? Number((remote.rate * (1 + effectiveMarkup / 100)).toFixed(4))
-            : Number(local.rate_per_1000);
+
+        // Preserve custom selling prices whenever locked or price-sync is turned off
+        const shouldRecalculate =
+          !isPriceLocked && (Number(local.sync_price) === 1 || overrideMarkup !== null);
+
+        const nextRetailRate = shouldRecalculate
+          ? computeRetailRate({
+              providerRate: remote.rate,
+              marginType: overrideMarkup !== null ? 'percentage' : marginType,
+              markupPct: effectiveMarkup,
+              fixedMargin: Number(local.fixed_margin || 0),
+            })
+          : Number(local.rate_per_1000);
 
         const nextName = syncDetails ? remote.name : local.name;
         const nextDesc =
@@ -205,6 +252,21 @@ export async function syncSingleProvider(
             local.id,
           ]
         );
+
+        await tx.execute(
+          `INSERT INTO provider_service_mappings (
+             provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+           ) VALUES (?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+          [providerId, remoteId, local.id, remote.rate, now, now]
+        );
+        await tx.execute(
+          `UPDATE provider_service_mappings
+           SET service_id = ?, last_remote_rate = ?, is_available = 1, last_seen_at = ?, updated_at = ?
+           WHERE provider_id = ? AND provider_service_id = ?`,
+          [local.id, remote.rate, now, now, providerId, remoteId]
+        );
+
         updated++;
       }
 
@@ -235,14 +297,20 @@ export async function syncSingleProvider(
           }
 
           const providerRate = Number(Number(remote.rate).toFixed(4));
-          const retailRate = Number((providerRate * (1 + defaultMarkup / 100)).toFixed(4));
+          const retailRate = computeRetailRate({
+            providerRate,
+            marginType: 'percentage',
+            markupPct: defaultMarkup,
+            fixedMargin: 0,
+          });
 
-          await tx.execute(
+          const insSvc = await tx.execute(
             `INSERT INTO services (
               category_id, provider_id, provider_service_id, name, description, package_type,
               rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-              cancel_enabled, speed_badge, is_featured, sort_order, is_active, sync_price, markup_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, 1, ?)`,
+              cancel_enabled, speed_badge, is_featured, sort_order, is_active, sync_price, markup_pct,
+              margin_type, fixed_margin, custom_price_locked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, 1, ?, 'percentage', 0, 0)`,
             [
               categoryId,
               providerId,
@@ -260,12 +328,20 @@ export async function syncSingleProvider(
               defaultMarkup,
             ]
           );
+
+          await tx.execute(
+            `INSERT INTO provider_service_mappings (
+               provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+             ) VALUES (?, ?, ?, ?, 1, ?, ?)
+             ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+            [providerId, remote.service, insSvc.lastInsertRowid, providerRate, now, now]
+          );
+
           existingRemoteIds.add(remote.service);
           imported++;
         }
       }
 
-      const now = nowSqlStr();
       await tx.execute(
         `UPDATE providers SET
            balance = ?,

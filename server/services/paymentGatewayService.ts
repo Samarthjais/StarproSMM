@@ -4,6 +4,7 @@ import { nowSqlStr } from '../db/adapter.js';
 import { decryptSecret, encryptSecret } from '../utils/crypto.js';
 import { getSettingsMap } from './settings.js';
 import { logActivity } from './audit.js';
+import { recordWalletTransaction } from './walletLedger.js';
 
 export type PaymentMethodType =
   | 'manual_bank'
@@ -269,10 +270,22 @@ export async function creditPendingPayment(
     }
 
     const credited = Number(p.total_credited);
+    const payerBefore = Number(payer.balance);
+    const payerAfter = Number((payerBefore + credited).toFixed(4));
     await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
-      Number((Number(payer.balance) + credited).toFixed(4)),
+      payerAfter,
       p.user_id,
     ]);
+    await recordWalletTransaction(tx, {
+      userId: p.user_id,
+      type: 'deposit',
+      amount: credited,
+      balanceBefore: payerBefore,
+      balanceAfter: payerAfter,
+      referenceType: 'payment',
+      referenceId: paymentId,
+      note: options.note || `Deposit #${paymentId} (${nextRef || 'gateway'})`,
+    });
 
     if (settings.referral_enabled !== '0' && payer.referred_by) {
       const pct = Number(settings.referral_commission_pct || 5);
@@ -283,14 +296,26 @@ export async function creditPendingPayment(
           [payer.referred_by]
         );
         if (refUser) {
+          const refBefore = Number(refUser.balance);
+          const refAfter = Number((refBefore + comm).toFixed(4));
           await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [
-            Number((Number(refUser.balance) + comm).toFixed(4)),
+            refAfter,
             payer.referred_by,
           ]);
           await tx.execute(
             "INSERT INTO referral_commissions (referrer_id, referred_user_id, payment_id, amount, status) VALUES (?, ?, ?, ?, 'credited')",
             [payer.referred_by, p.user_id, paymentId, comm]
           );
+          await recordWalletTransaction(tx, {
+            userId: payer.referred_by,
+            type: 'referral_commission',
+            amount: comm,
+            balanceBefore: refBefore,
+            balanceAfter: refAfter,
+            referenceType: 'payment',
+            referenceId: paymentId,
+            note: `Referral commission from payment #${paymentId}`,
+          });
         }
       }
     }
