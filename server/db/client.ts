@@ -513,7 +513,7 @@ export function getPostgresSecretsStatus(env: NodeJS.ProcessEnv = process.env) {
 }
 
 export async function verifyDatabaseSchema(activeDb: DbClient): Promise<DatabaseSchemaVerification> {
-  const expectedMigrationVersion = 5;
+  const expectedMigrationVersion = 8;
   const resolved = resolvePostgresConfig();
 
   // If PostgreSQL is configured, always inspect PostgreSQL directly so admin can verify cloud schema

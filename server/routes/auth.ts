@@ -139,7 +139,7 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
 
   const ip = getClientIp(req);
   const now = nowSqlStr();
-  const defaultCurrency = settings.default_currency || 'USD';
+  const defaultCurrency = settings.default_currency || 'INR';
   const emailVerified = settings.email_verification_required === '1' ? 0 : 1;
   const userReferralCode = generateReferralCode(username);
 
@@ -444,7 +444,7 @@ authRouter.post('/supabase-session', authLimiter, async (req, res) => {
       candidateUsername = `${candidateUsername.slice(0, 16)}_${generateToken(3)}`;
     }
 
-    const defaultCurrency = settings.default_currency || 'USD';
+    const defaultCurrency = settings.default_currency || 'INR';
     const userReferralCode = generateReferralCode(candidateUsername);
 
     const newUserId = await req.db.transaction(async (tx) => {

@@ -15,7 +15,8 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   primary_color: '#6366f1',
   accent_color: '#06b6d4',
   theme_mode: 'dark',
-  default_currency: 'USD',
+  default_currency: 'INR',
+  exchange_rate_provider: 'open_er_api',
   contact_email: 'support@starprosmm.example',
   support_phone: '',
   whatsapp_url: '',
@@ -64,12 +65,21 @@ async function seedWithClient(db: DbClient): Promise<void> {
 
   const currencyRow = await db.queryOne<{ c: number | string }>('SELECT COUNT(*) as c FROM currencies');
   if (Number(currencyRow?.c || 0) === 0) {
-    const sql =
-      'INSERT INTO currencies (code, symbol, rate_to_usd, is_default, is_active) VALUES (?, ?, ?, ?, ?) ON CONFLICT (code) DO NOTHING';
-    await db.execute(sql, ['USD', '$', 1, 1, 1]);
-    await db.execute(sql, ['EUR', '€', 0.92, 0, 1]);
-    await db.execute(sql, ['GBP', '£', 0.79, 0, 1]);
-    await db.execute(sql, ['INR', '₹', 84.0, 0, 1]);
+    const sql = `
+      INSERT INTO currencies (
+        code, name, symbol, decimal_places, symbol_position,
+        rate_to_usd, rate_mode, auto_rate, manual_rate, margin_pct,
+        min_deposit, max_deposit, deposit_enabled, is_default, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, 1) ON CONFLICT (code) DO NOTHING
+    `;
+    await db.execute(sql, ['INR', 'Indian Rupee', '₹', 2, 'prefix', 84.5, 'auto', 84.5, 84.5, 50, 500000, 1]);
+    await db.execute(sql, ['USD', 'US Dollar', '$', 2, 'prefix', 1, 'manual', 1, 1, 5, 10000, 0]);
+    await db.execute(sql, ['EUR', 'Euro', '€', 2, 'prefix', 0.92, 'auto', 0.92, 0.92, 5, 10000, 0]);
+    await db.execute(sql, ['GBP', 'British Pound', '£', 2, 'prefix', 0.79, 'auto', 0.79, 0.79, 5, 10000, 0]);
+    await db.execute(sql, ['AED', 'UAE Dirham', 'د.إ', 2, 'prefix', 3.6725, 'auto', 3.6725, 3.6725, 20, 40000, 0]);
+    await db.execute(sql, ['BDT', 'Bangladeshi Taka', '৳', 2, 'prefix', 119.5, 'auto', 119.5, 119.5, 200, 500000, 0]);
+    await db.execute(sql, ['PKR', 'Pakistani Rupee', '₨', 2, 'prefix', 278.5, 'auto', 278.5, 278.5, 500, 1000000, 0]);
+    await db.execute(sql, ['NPR', 'Nepalese Rupee', 'रु', 2, 'prefix', 135.2, 'auto', 135.2, 135.2, 200, 500000, 0]);
   }
 
   const moduleRow = await db.queryOne<{ c: number | string }>('SELECT COUNT(*) as c FROM modules');

@@ -5,6 +5,7 @@ import { decryptSecret, encryptSecret } from '../utils/crypto.js';
 import { getSettingsMap } from './settings.js';
 import { logActivity } from './audit.js';
 import { recordWalletTransaction } from './walletLedger.js';
+import { toMinorUnits } from './currencyService.js';
 
 export type PaymentMethodType =
   | 'manual_bank'
@@ -43,8 +44,21 @@ export interface PaymentMethodRow {
   bonus_pct: number;
   instructions: string;
   config_enc: string;
+  supported_currencies?: string;
   is_active: number;
   sort_order: number;
+}
+
+export function parseSupportedCurrencies(raw?: string | null): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  for (const part of String(raw).split(',')) {
+    const code = part.trim().toUpperCase();
+    if (/^[A-Z]{2,8}$/.test(code)) {
+      seen.add(code);
+    }
+  }
+  return Array.from(seen);
 }
 
 export interface PublicGatewayConfig {
@@ -162,6 +176,7 @@ export function sanitizeMethodForAdmin(row: PaymentMethodRow) {
     fee_pct: Number(row.fee_pct),
     bonus_pct: Number(row.bonus_pct),
     instructions: row.instructions,
+    supported_currencies: parseSupportedCurrencies(row.supported_currencies),
     is_active: Boolean(row.is_active),
     sort_order: Number(row.sort_order),
     is_automated: isAutomatedGatewayType(row.type),
@@ -201,6 +216,7 @@ export function sanitizeMethodForCustomer(row: PaymentMethodRow) {
     fee_pct: Number(row.fee_pct),
     bonus_pct: Number(row.bonus_pct),
     instructions: row.instructions,
+    supported_currencies: parseSupportedCurrencies(row.supported_currencies),
     is_automated: automated,
     is_configured: configured,
     public_config: {
@@ -215,6 +231,33 @@ export function sanitizeMethodForCustomer(row: PaymentMethodRow) {
   };
 }
 
+export function generatePaymentReference(): string {
+  const ts = Date.now().toString(36).toUpperCase();
+  const rnd = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `PAY-${ts}-${rnd}`;
+}
+
+export async function markPaymentFailed(
+  db: DbClient,
+  paymentId: number,
+  reason: string,
+  gatewayPayload?: string
+): Promise<boolean> {
+  const cleanReason = reason.trim().slice(0, 400) || 'Payment failed or expired.';
+  const cleanPayload = gatewayPayload ? gatewayPayload.slice(0, 1800) : '';
+  const upd = await db.execute(
+    `UPDATE payments
+     SET status = 'failed',
+         failure_reason = ?,
+         proof_note = CASE WHEN ? != '' AND proof_note = '' THEN ? ELSE proof_note END,
+         gateway_payload = CASE WHEN ? != '' THEN ? ELSE gateway_payload END,
+         updated_at = ?
+     WHERE id = ? AND status = 'pending'`,
+    [cleanReason, cleanReason, cleanReason, cleanPayload, cleanPayload, nowSqlStr(), paymentId]
+  );
+  return upd.changes > 0;
+}
+
 export async function creditPendingPayment(
   db: DbClient,
   paymentId: number,
@@ -226,7 +269,7 @@ export async function creditPendingPayment(
     gatewayPayload?: string;
     note?: string;
   }
-): Promise<{ ok: boolean; alreadyCompleted: boolean; credited: number }> {
+): Promise<{ ok: boolean; alreadyCompleted: boolean; credited: number; paymentReference?: string }> {
   const settings = await getSettingsMap(db);
 
   return db.transaction(async (tx) => {
@@ -238,8 +281,15 @@ export async function creditPendingPayment(
       total_credited: number;
       status: string;
       transaction_ref: string;
+      payment_reference: string;
+      original_amount: number | null;
+      original_currency: string | null;
+      exchange_rate: number | null;
+      settlement_currency: string | null;
     }>(
-      `SELECT id, user_id, amount, total_credited, status, transaction_ref FROM payments WHERE id = ?${lockSuffix}`,
+      `SELECT id, user_id, amount, total_credited, status, transaction_ref, payment_reference,
+              original_amount, original_currency, exchange_rate, settlement_currency
+       FROM payments WHERE id = ?${lockSuffix}`,
       [paymentId]
     );
 
@@ -247,7 +297,12 @@ export async function creditPendingPayment(
       throw new Error('Payment not found.');
     }
     if (p.status === 'completed') {
-      return { ok: true, alreadyCompleted: true, credited: 0 };
+      return {
+        ok: true,
+        alreadyCompleted: true,
+        credited: 0,
+        paymentReference: p.payment_reference || `PAY-${p.id}`,
+      };
     }
     if (p.status !== 'pending') {
       throw new Error('Only pending payments can be credited.');
@@ -255,11 +310,26 @@ export async function creditPendingPayment(
 
     const nextRef = options.transactionRef ? options.transactionRef.slice(0, 160) : p.transaction_ref;
     const nextPayload = options.gatewayPayload ? options.gatewayPayload.slice(0, 1800) : '';
+    const payRef = p.payment_reference || `PAY-${p.id}`;
+    const origCurrency = String(p.original_currency || 'USD').toUpperCase();
+    const origAmount = Number(p.original_amount ?? p.amount);
+    const exRate = Number(p.exchange_rate || 1);
+    const settleCur = String(p.settlement_currency || 'USD').toUpperCase();
 
-    await tx.execute(
-      "UPDATE payments SET status = 'completed', transaction_ref = ?, gateway_payload = CASE WHEN ? != '' THEN ? ELSE gateway_payload END, updated_at = ? WHERE id = ?",
-      [nextRef, nextPayload, nextPayload, nowSqlStr(), paymentId]
+    const upd = await tx.execute(
+      `UPDATE payments
+       SET status = 'completed',
+           transaction_ref = ?,
+           payment_reference = CASE WHEN COALESCE(payment_reference, '') = '' THEN ? ELSE payment_reference END,
+           gateway_payload = CASE WHEN ? != '' THEN ? ELSE gateway_payload END,
+           failure_reason = '',
+           updated_at = ?
+       WHERE id = ? AND status = 'pending'`,
+      [nextRef, payRef, nextPayload, nextPayload, nowSqlStr(), paymentId]
     );
+    if (upd.changes === 0) {
+      return { ok: true, alreadyCompleted: true, credited: 0, paymentReference: payRef };
+    }
 
     const payer = await tx.queryOne<{ balance: number; referred_by: number | null }>(
       `SELECT balance, referred_by FROM users WHERE id = ?${lockSuffix}`,
@@ -284,7 +354,13 @@ export async function creditPendingPayment(
       balanceAfter: payerAfter,
       referenceType: 'payment',
       referenceId: paymentId,
-      note: options.note || `Deposit #${paymentId} (${nextRef || 'gateway'})`,
+      note:
+        options.note ||
+        `Deposit #${paymentId} (${origAmount} ${origCurrency} @ ${exRate} -> $${credited} ${settleCur})`,
+      originalAmount: origAmount,
+      originalCurrency: origCurrency,
+      exchangeRate: exRate,
+      settlementCurrency: settleCur,
     });
 
     if (settings.referral_enabled !== '0' && payer.referred_by) {
@@ -315,6 +391,10 @@ export async function creditPendingPayment(
             referenceType: 'payment',
             referenceId: paymentId,
             note: `Referral commission from payment #${paymentId}`,
+            originalAmount: comm,
+            originalCurrency: settleCur,
+            exchangeRate: 1,
+            settlementCurrency: settleCur,
           });
         }
       }
@@ -324,11 +404,106 @@ export async function creditPendingPayment(
       tx,
       options.actorUserId,
       options.actionName || 'payment_approved',
-      options.note || `Credited payment #${paymentId} ($${credited} to user #${p.user_id})`,
+      options.note ||
+        `Credited payment #${paymentId} (${payRef}: ${origAmount} ${origCurrency} @ ${exRate} = $${credited} ${settleCur} to user #${p.user_id})`,
       options.ipAddress
     );
 
-    return { ok: true, alreadyCompleted: false, credited };
+    return { ok: true, alreadyCompleted: false, credited, paymentReference: payRef };
+  });
+}
+
+export async function reverseCompletedPayment(
+  db: DbClient,
+  paymentId: number,
+  options: {
+    actorUserId: number;
+    ipAddress: string;
+    reason?: string;
+  }
+): Promise<{ ok: boolean; debited: number; paymentReference: string }> {
+  return db.transaction(async (tx) => {
+    const lockSuffix = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+    const p = await tx.queryOne<{
+      id: number;
+      user_id: number;
+      amount: number;
+      total_credited: number;
+      status: string;
+      payment_reference: string;
+      original_amount: number | null;
+      original_currency: string | null;
+      exchange_rate: number | null;
+      settlement_currency: string | null;
+    }>(
+      `SELECT id, user_id, amount, total_credited, status, payment_reference,
+              original_amount, original_currency, exchange_rate, settlement_currency
+       FROM payments WHERE id = ?${lockSuffix}`,
+      [paymentId]
+    );
+    if (!p) throw new Error('Payment not found.');
+    if (p.status !== 'completed') {
+      throw new Error('Only completed deposits can be reversed or refunded.');
+    }
+
+    const payer = await tx.queryOne<{ balance: number }>(
+      `SELECT balance FROM users WHERE id = ?${lockSuffix}`,
+      [p.user_id]
+    );
+    if (!payer) throw new Error('Payer account not found.');
+
+    const debitUsd = Number(p.total_credited);
+    const before = Number(payer.balance);
+    if (before < debitUsd) {
+      throw new Error(
+        `Customer balance ($${before.toFixed(2)}) is lower than deposit credit ($${debitUsd.toFixed(2)}).`
+      );
+    }
+
+    const origCurrency = String(p.original_currency || 'USD').toUpperCase();
+    const origAmount = Number(p.original_amount ?? p.amount);
+    const exRate = Number(p.exchange_rate || 1);
+    const settleCur = String(p.settlement_currency || 'USD').toUpperCase();
+    const payRef = p.payment_reference || `PAY-${p.id}`;
+    const cleanReason = (options.reason || 'Payment reversed / refunded by administrator').trim().slice(0, 380);
+
+    const upd = await tx.execute(
+      `UPDATE payments
+       SET status = 'rejected',
+           failure_reason = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'completed'`,
+      [`Reversed: ${cleanReason}`, nowSqlStr(), paymentId]
+    );
+    if (upd.changes === 0) {
+      throw new Error('Deposit was already reversed.');
+    }
+
+    const after = Number((before - debitUsd).toFixed(4));
+    await tx.execute('UPDATE users SET balance = ? WHERE id = ?', [after, p.user_id]);
+    await recordWalletTransaction(tx, {
+      userId: p.user_id,
+      type: 'admin_debit',
+      amount: -debitUsd,
+      balanceBefore: before,
+      balanceAfter: after,
+      referenceType: 'payment_reversal',
+      referenceId: paymentId,
+      note: `Payment reversal #${paymentId} (${origAmount} ${origCurrency} @ ${exRate}): ${cleanReason}`,
+      originalAmount: -origAmount,
+      originalCurrency: origCurrency,
+      exchangeRate: exRate,
+      settlementCurrency: settleCur,
+    });
+    await logActivity(
+      tx,
+      options.actorUserId,
+      'payment_reversed',
+      `Reversed payment #${paymentId} (${payRef}: -${origAmount} ${origCurrency} @ ${exRate} = -$${debitUsd} ${settleCur})`,
+      options.ipAddress
+    );
+
+    return { ok: true, debited: debitUsd, paymentReference: payRef };
   });
 }
 
@@ -443,7 +618,12 @@ async function getPayPalAccessToken(cfg: GatewayConfig): Promise<{ baseUrl: stri
 export interface CheckoutSessionResult {
   action: 'redirect' | 'razorpay_modal';
   paymentId: number;
+  paymentReference: string;
   totalCredited: number;
+  originalAmount: number;
+  originalCurrency: string;
+  exchangeRate: number;
+  settlementCurrency: string;
   checkoutUrl?: string;
   sessionId: string;
   keyId?: string;
@@ -453,6 +633,10 @@ export interface CheckoutSessionResult {
   methodName?: string;
 }
 
+const PAYPAL_SUPPORTED_CURRENCIES = new Set([
+  'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'CHF', 'SGD', 'HKD', 'JPY', 'BRL', 'MYR', 'NZD', 'SEK', 'NOK', 'DKK', 'PLN',
+]);
+
 export async function createGatewayCheckout(
   db: DbClient,
   params: {
@@ -460,6 +644,9 @@ export async function createGatewayCheckout(
     userEmail: string;
     method: PaymentMethodRow;
     amountUsd: number;
+    originalAmount?: number;
+    originalCurrency?: string;
+    exchangeRate?: number;
     returnBaseUrl: string;
     ipAddress: string;
   }
@@ -470,24 +657,34 @@ export async function createGatewayCheckout(
     throw new Error(`${method.name} is not configured yet. Please add API credentials in Admin -> Payments.`);
   }
 
-  const amount = Number(amountUsd.toFixed(2));
-  const fee = Number(((amount * Number(method.fee_pct)) / 100).toFixed(2));
-  const bonus = Number(((amount * Number(method.bonus_pct)) / 100).toFixed(2));
+  const origCurrency = String(params.originalCurrency || 'USD').toUpperCase();
+  const exRate = params.exchangeRate && params.exchangeRate > 0 ? Number(params.exchangeRate) : 1;
+  const origAmount = Number((params.originalAmount ?? amountUsd).toFixed(2));
+  const amount = Number(amountUsd.toFixed(4));
+  const fee = Number(((amount * Number(method.fee_pct)) / 100).toFixed(4));
+  const bonus = Number(((amount * Number(method.bonus_pct)) / 100).toFixed(4));
   const totalCredited = Number(Math.max(0, amount + bonus - fee).toFixed(2));
+  const paymentReference = generatePaymentReference();
 
   const ins = await db.execute(
     `INSERT INTO payments (
       user_id, method_id, amount, bonus_amount, fee_amount, total_credited,
-      transaction_ref, proof_note, status, ip_address, gateway_type
-    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, 'pending', ?, ?)`,
+      original_amount, original_currency, exchange_rate, converted_amount, settlement_currency,
+      transaction_ref, proof_note, payment_reference, status, ip_address, gateway_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USD', '', ?, ?, 'pending', ?, ?)`,
     [
       userId,
       method.id,
-      amount,
-      bonus,
-      fee,
+      Number(amount.toFixed(2)),
+      Number(bonus.toFixed(2)),
+      Number(fee.toFixed(2)),
       totalCredited,
-      `Online checkout initiated via ${method.name}`,
+      origAmount,
+      origCurrency,
+      exRate,
+      Number(amount.toFixed(2)),
+      `Online checkout initiated via ${method.name} (${origAmount} ${origCurrency} @ ${exRate})`,
+      paymentReference,
       ipAddress,
       method.type,
     ]
@@ -507,12 +704,17 @@ export async function createGatewayCheckout(
       form.set('client_reference_id', String(paymentId));
       form.set('customer_email', userEmail);
       form.set('line_items[0][quantity]', '1');
-      form.set('line_items[0][price_data][currency]', 'usd');
-      form.set('line_items[0][price_data][unit_amount]', String(Math.round(amount * 100)));
-      form.set('line_items[0][price_data][product_data][name]', `StarproSMM Wallet Deposit ($${amount.toFixed(2)})`);
+      form.set('line_items[0][price_data][currency]', origCurrency.toLowerCase());
+      form.set('line_items[0][price_data][unit_amount]', String(toMinorUnits(origAmount, origCurrency)));
+      form.set(
+        'line_items[0][price_data][product_data][name]',
+        `StarproSMM Wallet Deposit (${origAmount.toFixed(2)} ${origCurrency})`
+      );
       form.set('metadata[payment_id]', String(paymentId));
       form.set('metadata[user_id]', String(userId));
       form.set('metadata[method_id]', String(method.id));
+      form.set('metadata[original_currency]', origCurrency);
+      form.set('metadata[original_amount]', String(origAmount));
 
       const { status, data } = await fetchJsonWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
         method: 'POST',
@@ -535,29 +737,38 @@ export async function createGatewayCheckout(
         db,
         userId,
         'checkout_initiated',
-        `Stripe checkout #${paymentId} for $${amount}`,
+        `Stripe checkout #${paymentId} for ${origAmount} ${origCurrency} ($${amount.toFixed(2)} USD)`,
         ipAddress
       );
       return {
         action: 'redirect',
         paymentId,
+        paymentReference,
         totalCredited,
+        originalAmount: origAmount,
+        originalCurrency: origCurrency,
+        exchangeRate: exRate,
+        settlementCurrency: 'USD',
         checkoutUrl: data.url,
         sessionId: data.id,
       };
     }
 
     if (method.type === 'razorpay') {
-      const targetCurrency = cfg.currency === 'INR' ? 'INR' : 'USD';
+      const targetCurrency = origCurrency === 'INR' || cfg.currency === 'INR' ? 'INR' : 'USD';
       let chargeAmount = amount;
       if (targetCurrency === 'INR') {
-        const inrRow = await db.queryOne<{ rate_to_usd: number }>(
-          "SELECT rate_to_usd FROM currencies WHERE code = 'INR' AND is_active = 1"
-        );
-        const rate = Number(inrRow?.rate_to_usd || 84);
-        chargeAmount = Number((amount * rate).toFixed(2));
+        if (origCurrency === 'INR') {
+          chargeAmount = origAmount;
+        } else {
+          const inrRow = await db.queryOne<{ rate_to_usd: number }>(
+            "SELECT rate_to_usd FROM currencies WHERE code = 'INR' AND is_active = 1"
+          );
+          const rate = Number(inrRow?.rate_to_usd || 84.5);
+          chargeAmount = Number((amount * rate).toFixed(2));
+        }
       }
-      const amountSubunits = Math.max(100, Math.round(chargeAmount * 100));
+      const amountSubunits = Math.max(100, toMinorUnits(chargeAmount, targetCurrency));
       const auth = Buffer.from(`${cfg.key_id}:${cfg.key_secret}`).toString('base64');
 
       const { status, data } = await fetchJsonWithTimeout('https://api.razorpay.com/v1/orders', {
@@ -574,6 +785,9 @@ export async function createGatewayCheckout(
             payment_id: String(paymentId),
             user_id: String(userId),
             usd_amount: amount.toFixed(2),
+            original_currency: origCurrency,
+            original_amount: String(origAmount),
+            exchange_rate: String(exRate),
           },
         }),
       });
@@ -590,13 +804,18 @@ export async function createGatewayCheckout(
         db,
         userId,
         'checkout_initiated',
-        `Razorpay order #${paymentId} for $${amount} (${targetCurrency})`,
+        `Razorpay order #${paymentId} for ${chargeAmount} ${targetCurrency} (locked $${amount.toFixed(2)} USD)`,
         ipAddress
       );
       return {
         action: 'razorpay_modal',
         paymentId,
+        paymentReference,
         totalCredited,
+        originalAmount: origAmount,
+        originalCurrency: origCurrency,
+        exchangeRate: exRate,
+        settlementCurrency: 'USD',
         sessionId: data.id,
         orderId: data.id,
         keyId: cfg.key_id,
@@ -607,6 +826,8 @@ export async function createGatewayCheckout(
     }
 
     if (method.type === 'paypal') {
+      const ppCurrency = PAYPAL_SUPPORTED_CURRENCIES.has(origCurrency) ? origCurrency : 'USD';
+      const ppValue = ppCurrency === origCurrency ? origAmount.toFixed(2) : amount.toFixed(2);
       const { baseUrl, token } = await getPayPalAccessToken(cfg);
       const { status, data } = await fetchJsonWithTimeout(`${baseUrl}/v2/checkout/orders`, {
         method: 'POST',
@@ -620,10 +841,10 @@ export async function createGatewayCheckout(
             {
               reference_id: String(paymentId),
               custom_id: String(paymentId),
-              description: `StarproSMM Wallet Deposit ($${amount.toFixed(2)})`,
+              description: `StarproSMM Wallet Deposit (${ppValue} ${ppCurrency})`,
               amount: {
-                currency_code: 'USD',
-                value: amount.toFixed(2),
+                currency_code: ppCurrency,
+                value: ppValue,
               },
             },
           ],
@@ -653,13 +874,18 @@ export async function createGatewayCheckout(
         db,
         userId,
         'checkout_initiated',
-        `PayPal order #${paymentId} for $${amount}`,
+        `PayPal order #${paymentId} for ${ppValue} ${ppCurrency}`,
         ipAddress
       );
       return {
         action: 'redirect',
         paymentId,
+        paymentReference,
         totalCredited,
+        originalAmount: origAmount,
+        originalCurrency: origCurrency,
+        exchangeRate: exRate,
+        settlementCurrency: 'USD',
         checkoutUrl: approveHref,
         sessionId: data.id,
       };
@@ -675,16 +901,18 @@ export async function createGatewayCheckout(
         },
         body: JSON.stringify({
           name: 'StarproSMM Wallet Deposit',
-          description: `Wallet deposit #${paymentId} ($${amount.toFixed(2)} USD)`,
+          description: `Wallet deposit #${paymentId} (${origAmount.toFixed(2)} ${origCurrency})`,
           pricing_type: 'fixed_price',
           local_price: {
-            amount: amount.toFixed(2),
-            currency: 'USD',
+            amount: origAmount.toFixed(2),
+            currency: origCurrency,
           },
           metadata: {
             payment_id: String(paymentId),
             user_id: String(userId),
             method_id: String(method.id),
+            original_currency: origCurrency,
+            original_amount: String(origAmount),
           },
           redirect_url: successUrl,
           cancel_url: cancelUrl,
@@ -707,13 +935,18 @@ export async function createGatewayCheckout(
         db,
         userId,
         'checkout_initiated',
-        `Coinbase charge #${paymentId} for $${amount}`,
+        `Coinbase charge #${paymentId} for ${origAmount} ${origCurrency}`,
         ipAddress
       );
       return {
         action: 'redirect',
         paymentId,
+        paymentReference,
         totalCredited,
+        originalAmount: origAmount,
+        originalCurrency: origCurrency,
+        exchangeRate: exRate,
+        settlementCurrency: 'USD',
         checkoutUrl: hostedUrl,
         sessionId,
       };
@@ -721,11 +954,11 @@ export async function createGatewayCheckout(
 
     throw new Error('Selected payment method uses manual verification rather than instant checkout.');
   } catch (err) {
-    await db.execute("UPDATE payments SET status = 'rejected', proof_note = ?, updated_at = ? WHERE id = ?", [
-      err instanceof Error ? err.message.slice(0, 400) : 'Gateway initialization failed',
-      nowSqlStr(),
-      paymentId,
-    ]);
+    const reason = err instanceof Error ? err.message.slice(0, 400) : 'Gateway initialization failed';
+    await db.execute(
+      "UPDATE payments SET status = 'failed', failure_reason = ?, proof_note = ?, updated_at = ? WHERE id = ?",
+      [reason, reason, nowSqlStr(), paymentId]
+    );
     throw err;
   }
 }
@@ -749,6 +982,8 @@ export async function verifyGatewayReturn(
     method_id: number | null;
     amount: number;
     total_credited: number;
+    original_amount: number | null;
+    original_currency: string | null;
     status: string;
     gateway_type: string;
     gateway_session_id: string;
@@ -766,7 +1001,11 @@ export async function verifyGatewayReturn(
     };
   }
   if (payment.status !== 'pending') {
-    throw new Error('This payment request was cancelled or rejected.');
+    throw new Error(
+      payment.status === 'failed'
+        ? 'This payment failed. Please initiate a new deposit.'
+        : 'This payment request was cancelled or rejected.'
+    );
   }
   if (!payment.method_id) {
     throw new Error('Payment method configuration missing.');
@@ -804,7 +1043,11 @@ export async function verifyGatewayReturn(
         message: 'Stripe payment is still processing.',
       };
     }
-    if (Number(data.amount_total) !== Math.round(Number(payment.amount) * 100)) {
+    const expectedMinor = toMinorUnits(
+      Number(payment.original_amount ?? payment.amount),
+      payment.original_currency || 'USD'
+    );
+    if (Number(data.amount_total) !== expectedMinor) {
       throw new Error('Stripe payment amount mismatch.');
     }
     const creditRes = await creditPendingPayment(db, payment.id, {

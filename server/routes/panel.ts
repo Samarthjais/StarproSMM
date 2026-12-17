@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { getClientIp, requireAuth } from '../middleware/auth.js';
 import {
   checkOrderRefillStatus,
-  getEffectiveServiceRate,
   OrderValidationError,
   placeOrder,
   submitOrderTaskRequest,
@@ -26,11 +25,19 @@ import { parsePositiveIntId } from '../utils/validation.js';
 import { config } from '../config.js';
 import {
   createGatewayCheckout,
+  generatePaymentReference,
   isAutomatedGatewayType,
+  markPaymentFailed,
+  parseSupportedCurrencies,
   sanitizeMethodForCustomer,
   verifyGatewayReturn,
   type PaymentMethodRow,
 } from '../services/paymentGatewayService.js';
+import {
+  convertToUsdSettlement,
+  formatAmountWithCurrency,
+  type DbCurrencyRow,
+} from '../services/currencyService.js';
 
 function resolveReturnBaseUrl(originHeader: string | undefined): string {
   if (originHeader) {
@@ -104,33 +111,107 @@ panelRouter.get('/overview', async (req, res) => {
 });
 
 panelRouter.get('/services', async (req, res) => {
-  const categories = await req.db.query(
-    'SELECT id, name, icon, sort_order FROM categories WHERE is_active = 1 AND is_secret = 0 ORDER BY sort_order ASC, id ASC'
-  );
+  const startedAt = Date.now();
+  const search = String(req.query.q || '').trim().toLowerCase();
+  const categoryId = Number(req.query.category_id || 0);
 
-  const rawServices = await req.db.query<Record<string, unknown>>(
-    `SELECT s.id, s.category_id, s.name, s.description, s.package_type, s.rate_per_1000,
-            s.min_qty, s.max_qty, s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled,
-            s.speed_badge, s.is_featured, s.sort_order, c.name as category_name
-     FROM services s
-     JOIN categories c ON c.id = s.category_id
-     WHERE s.is_active = 1 AND c.is_active = 1 AND c.is_secret = 0
-     ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC`
-  );
+  let sql = `
+    SELECT s.id, s.category_id, s.name, s.description, s.package_type, s.rate_per_1000,
+           COALESCE(ucr.custom_rate, s.rate_per_1000) as effective_rate_per_1000,
+           s.min_qty, s.max_qty, s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled,
+           s.speed_badge, s.is_featured, s.sort_order, c.name as category_name,
+           1 as is_available
+    FROM services s
+    JOIN categories c ON c.id = s.category_id
+    LEFT JOIN providers p ON p.id = s.provider_id
+    LEFT JOIN provider_service_mappings psm
+      ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+    LEFT JOIN user_custom_rates ucr
+      ON ucr.service_id = s.id AND ucr.user_id = ?
+    WHERE s.is_active = 1
+      AND c.is_active = 1
+      AND c.is_secret = 0
+      AND (s.provider_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active' AND COALESCE(psm.is_available, 1) = 1))
+  `;
+  const params: (string | number)[] = [req.user!.id];
+  if (categoryId > 0) {
+    sql += ' AND s.category_id = ?';
+    params.push(categoryId);
+  }
+  if (search) {
+    const numId = Number(search);
+    if (Number.isInteger(numId) && numId > 0) {
+      sql += ' AND (LOWER(s.name) LIKE ? OR LOWER(s.description) LIKE ? OR s.id = ?)';
+      params.push(`%${search}%`, `%${search}%`, numId);
+    } else {
+      sql += ' AND (LOWER(s.name) LIKE ? OR LOWER(s.description) LIKE ?)';
+      params.push(`%${search}%`, `%${search}%`);
+    }
+  }
+  sql += ' ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC';
 
-  const services = await Promise.all(
-    rawServices.map(async (s) => ({
-      ...s,
-      rate_per_1000: await getEffectiveServiceRate(
-        req.db,
-        req.user!.id,
-        Number(s.id),
-        Number(s.rate_per_1000)
-      ),
-    }))
-  );
+  const [categories, rawServices, hiddenRow, provRows] = await Promise.all([
+    req.db.query(
+      'SELECT id, name, icon, sort_order FROM categories WHERE is_active = 1 AND is_secret = 0 ORDER BY sort_order ASC, id ASC'
+    ),
+    req.db.query<Record<string, unknown>>(sql, params),
+    req.db.queryOne<{ c: number | string }>(
+      `SELECT COUNT(*) as c
+       FROM services s
+       JOIN categories c ON c.id = s.category_id
+       LEFT JOIN providers p ON p.id = s.provider_id
+       LEFT JOIN provider_service_mappings psm
+         ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+       WHERE s.is_active = 1
+         AND c.is_active = 1
+         AND c.is_secret = 0
+         AND s.provider_id IS NOT NULL
+         AND (p.id IS NULL OR p.status != 'active' OR COALESCE(psm.is_available, 1) = 0)`
+    ),
+    req.db.query<{ name: string; status: string; last_sync_error: string }>(
+      'SELECT name, status, last_sync_error FROM providers ORDER BY id ASC'
+    ),
+  ]);
 
-  res.json({ categories, services });
+  const services = rawServices.map((s) => {
+    const effectiveRate = Number(s.effective_rate_per_1000 ?? s.rate_per_1000);
+    const { effective_rate_per_1000: _discard, ...rest } = s;
+    return {
+      ...rest,
+      rate_per_1000: effectiveRate,
+    };
+  });
+
+  const disconnectedProviders = provRows.filter((p) => p.status !== 'active');
+  const erroredProviders = provRows.filter((p) => p.status === 'active' && Boolean(p.last_sync_error));
+  const queryMs = Date.now() - startedAt;
+
+  res.json({
+    categories,
+    services,
+    meta: {
+      query_ms: queryMs,
+      total_active: services.length,
+    },
+    diagnostics: {
+      active_count: services.length,
+      hidden_unavailable_count: Number(hiddenRow?.c || 0),
+      disconnected_providers_count: disconnectedProviders.length,
+      errored_providers_count: erroredProviders.length,
+      provider_alerts: [
+        ...disconnectedProviders.map((p) => ({
+          provider_name: p.name,
+          status: 'disconnected',
+          message: `${p.name} is currently inactive/disconnected.`,
+        })),
+        ...erroredProviders.map((p) => ({
+          provider_name: p.name,
+          status: 'error',
+          message: p.last_sync_error,
+        })),
+      ],
+    },
+  });
 });
 
 const createOrderSchema = z.object({
@@ -338,20 +419,141 @@ panelRouter.get('/funds/methods', async (req, res) => {
   const banks = await req.db.query(
     'SELECT id, bank_name, branch, account_number, iban, account_holder FROM bank_accounts WHERE is_active = 1'
   );
-  res.json({ methods, banks });
+  const currencies = await req.db.query<DbCurrencyRow>(
+    `SELECT id, code, name, symbol, decimal_places, symbol_position, rate_to_usd,
+            rate_mode, auto_rate, manual_rate, margin_pct, min_deposit, max_deposit,
+            deposit_enabled, is_default, is_active, rate_updated_at
+     FROM currencies
+     WHERE is_active = 1 AND deposit_enabled = 1
+     ORDER BY is_default DESC, id ASC`
+  );
+  res.json({ methods, banks, currencies });
 });
+
+async function resolveDepositQuote(
+  db: import('../db/adapter.js').DbClient,
+  method: PaymentMethodRow,
+  rawAmount: number,
+  requestedCurrency?: string
+): Promise<
+  | {
+      ok: true;
+      originalAmount: number;
+      originalCurrency: string;
+      exchangeRate: number;
+      convertedAmountUsd: number;
+      settlementCurrency: 'USD';
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const explicitCurrency = requestedCurrency ? requestedCurrency.trim().toUpperCase() : '';
+
+  if (!explicitCurrency) {
+    if (rawAmount < Number(method.min_amount) || rawAmount > Number(method.max_amount)) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Amount must be between $${method.min_amount} and $${method.max_amount}.`,
+      };
+    }
+    const supported = parseSupportedCurrencies(method.supported_currencies);
+    if (supported.length > 0 && !supported.includes('USD')) {
+      return {
+        ok: false,
+        status: 400,
+        error: `${method.name} does not support USD deposits.`,
+      };
+    }
+    const cleanUsd = Number(rawAmount.toFixed(2));
+    return {
+      ok: true,
+      originalAmount: cleanUsd,
+      originalCurrency: 'USD',
+      exchangeRate: 1,
+      convertedAmountUsd: cleanUsd,
+      settlementCurrency: 'USD',
+    };
+  }
+
+  const cur = await db.queryOne<DbCurrencyRow>(
+    `SELECT id, code, name, symbol, decimal_places, symbol_position, rate_to_usd,
+            rate_mode, auto_rate, manual_rate, margin_pct, min_deposit, max_deposit,
+            deposit_enabled, is_default, is_active, rate_updated_at
+     FROM currencies
+     WHERE UPPER(code) = ? AND is_active = 1`,
+    [explicitCurrency]
+  );
+
+  if (!cur || Number(cur.deposit_enabled ?? 1) !== 1) {
+    return {
+      ok: false,
+      status: 400,
+      error: `${explicitCurrency} is currently disabled for customer deposits.`,
+    };
+  }
+
+  const supported = parseSupportedCurrencies(method.supported_currencies);
+  if (supported.length > 0 && !supported.includes(cur.code.toUpperCase())) {
+    return {
+      ok: false,
+      status: 400,
+      error: `${method.name} is not enabled for ${cur.code} deposits.`,
+    };
+  }
+
+  const curMin = Number(cur.min_deposit ?? 0);
+  const curMax = Number(cur.max_deposit ?? 1_000_000);
+  if (rawAmount < curMin || rawAmount > curMax) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Deposit amount for ${cur.code} must be between ${formatAmountWithCurrency(curMin, cur)} and ${formatAmountWithCurrency(curMax, cur)}.`,
+    };
+  }
+
+  const settlement = convertToUsdSettlement(rawAmount, cur);
+  const methodMinUsd = Number(method.min_amount || 0);
+  const methodMaxUsd = Number(method.max_amount || 1_000_000);
+  if (
+    settlement.convertedAmountUsd < methodMinUsd - 0.01 ||
+    settlement.convertedAmountUsd > methodMaxUsd + 0.01
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: `${method.name} accepts deposits equivalent to $${methodMinUsd}–$${methodMaxUsd} USD (your amount converts to $${settlement.convertedAmountUsd.toFixed(2)} USD).`,
+    };
+  }
+
+  return {
+    ok: true,
+    ...settlement,
+  };
+}
+
+const ALLOWED_PROOF_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 
 const depositSchema = z.object({
   method_id: z.coerce.number().int().positive(),
-  amount: z.coerce.number().positive().max(100000),
+  amount: z.coerce.number().positive().max(500_000_000),
+  currency: z.string().trim().min(2).max(8).optional(),
   transaction_ref: z.string().trim().min(2).max(160),
   proof_note: z.string().trim().max(500).optional().default(''),
+  proof_image_data: z.string().trim().max(2_100_000).optional().default(''),
 });
 
 panelRouter.post('/funds/deposit', async (req, res) => {
   const parsed = depositSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid deposit details.' });
+    return;
+  }
+
+  const proofImageData = parsed.data.proof_image_data || '';
+  if (proofImageData && !ALLOWED_PROOF_DATA_URI_RE.test(proofImageData)) {
+    res.status(400).json({
+      error: 'Payment receipt must be a valid PNG, JPEG, or WebP image under 1.5 MB.',
+    });
     return;
   }
 
@@ -370,32 +572,52 @@ panelRouter.post('/funds/deposit', async (req, res) => {
     });
     return;
   }
-  if (parsed.data.amount < Number(method.min_amount) || parsed.data.amount > Number(method.max_amount)) {
-    res.status(400).json({
-      error: `Amount must be between $${method.min_amount} and $${method.max_amount}.`,
+
+  const quote = await resolveDepositQuote(req.db, method, parsed.data.amount, parsed.data.currency);
+  if (!quote.ok) {
+    res.status(quote.status).json({ error: quote.error });
+    return;
+  }
+
+  const normalizedRef = parsed.data.transaction_ref.trim();
+  const duplicateRef = await req.db.queryOne<{ id: number; status: string }>(
+    "SELECT id, status FROM payments WHERE LOWER(TRIM(transaction_ref)) = LOWER(?) AND status IN ('pending', 'completed') LIMIT 1",
+    [normalizedRef]
+  );
+  if (duplicateRef) {
+    res.status(409).json({
+      error: `Transaction reference "${normalizedRef}" has already been submitted (${duplicateRef.status}).`,
     });
     return;
   }
 
-  const amount = Number(parsed.data.amount.toFixed(2));
-  const fee = Number(((amount * Number(method.fee_pct)) / 100).toFixed(2));
-  const bonus = Number(((amount * Number(method.bonus_pct)) / 100).toFixed(2));
-  const totalCredited = Number(Math.max(0, amount + bonus - fee).toFixed(2));
+  const amountUsd = Number(quote.convertedAmountUsd.toFixed(2));
+  const fee = Number(((amountUsd * Number(method.fee_pct)) / 100).toFixed(2));
+  const bonus = Number(((amountUsd * Number(method.bonus_pct)) / 100).toFixed(2));
+  const totalCredited = Number(Math.max(0, amountUsd + bonus - fee).toFixed(2));
+  const paymentReference = generatePaymentReference();
 
   const ins = await req.db.execute(
     `INSERT INTO payments (
       user_id, method_id, amount, bonus_amount, fee_amount, total_credited,
-      transaction_ref, proof_note, status, ip_address, gateway_type
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      original_amount, original_currency, exchange_rate, converted_amount, settlement_currency,
+      transaction_ref, proof_note, payment_reference, proof_image_data, status, ip_address, gateway_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, 'pending', ?, ?)`,
     [
       req.user!.id,
       method.id,
-      amount,
+      amountUsd,
       bonus,
       fee,
       totalCredited,
-      parsed.data.transaction_ref,
+      quote.originalAmount,
+      quote.originalCurrency,
+      quote.exchangeRate,
+      amountUsd,
+      normalizedRef,
       parsed.data.proof_note,
+      paymentReference,
+      proofImageData,
       getClientIp(req),
       method.type,
     ]
@@ -405,19 +627,26 @@ panelRouter.post('/funds/deposit', async (req, res) => {
     req.db,
     req.user!.id,
     'deposit_submitted',
-    `Submitted $${amount} via ${method.name} (ref: ${parsed.data.transaction_ref})`,
+    `Submitted ${quote.originalAmount} ${quote.originalCurrency} (@ ${quote.exchangeRate} = $${amountUsd} USD) via ${method.name} (${paymentReference}, ref: ${normalizedRef})`,
     getClientIp(req)
   );
   res.status(201).json({
     paymentId: ins.lastInsertRowid,
+    paymentReference,
     status: 'pending',
     totalCredited,
+    originalAmount: quote.originalAmount,
+    originalCurrency: quote.originalCurrency,
+    exchangeRate: quote.exchangeRate,
+    convertedAmountUsd: amountUsd,
+    settlementCurrency: 'USD',
   });
 });
 
 const checkoutSchema = z.object({
   method_id: z.coerce.number().int().positive(),
-  amount: z.coerce.number().positive().max(100000),
+  amount: z.coerce.number().positive().max(500_000_000),
+  currency: z.string().trim().min(2).max(8).optional(),
 });
 
 panelRouter.post('/funds/checkout', async (req, res) => {
@@ -439,10 +668,10 @@ panelRouter.post('/funds/checkout', async (req, res) => {
     res.status(400).json({ error: 'This payment method uses manual deposit verification.' });
     return;
   }
-  if (parsed.data.amount < Number(method.min_amount) || parsed.data.amount > Number(method.max_amount)) {
-    res.status(400).json({
-      error: `Amount must be between $${method.min_amount} and $${method.max_amount}.`,
-    });
+
+  const quote = await resolveDepositQuote(req.db, method, parsed.data.amount, parsed.data.currency);
+  if (!quote.ok) {
+    res.status(quote.status).json({ error: quote.error });
     return;
   }
 
@@ -451,7 +680,10 @@ panelRouter.post('/funds/checkout', async (req, res) => {
       userId: req.user!.id,
       userEmail: req.user!.email,
       method,
-      amountUsd: parsed.data.amount,
+      amountUsd: quote.convertedAmountUsd,
+      originalAmount: quote.originalAmount,
+      originalCurrency: quote.originalCurrency,
+      exchangeRate: quote.exchangeRate,
       returnBaseUrl: resolveReturnBaseUrl(req.headers.origin),
       ipAddress: getClientIp(req),
     });
@@ -470,12 +702,32 @@ const verifySchema = z.object({
   razorpay_order_id: z.string().trim().max(300).optional(),
   razorpay_payment_id: z.string().trim().max(300).optional(),
   razorpay_signature: z.string().trim().max(300).optional(),
+  mark_failed: z.boolean().optional(),
+  failure_reason: z.string().trim().max(400).optional(),
 });
 
 panelRouter.post('/funds/verify', async (req, res) => {
   const parsed = verifySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid verification payload.' });
+    return;
+  }
+
+  if (parsed.data.mark_failed) {
+    const owned = await req.db.queryOne<{ id: number }>(
+      'SELECT id FROM payments WHERE id = ? AND user_id = ?',
+      [parsed.data.payment_id, req.user!.id]
+    );
+    if (!owned) {
+      res.status(404).json({ error: 'Payment record not found.' });
+      return;
+    }
+    await markPaymentFailed(
+      req.db,
+      parsed.data.payment_id,
+      parsed.data.failure_reason || 'Checkout cancelled or gateway declined payment.'
+    );
+    res.json({ status: 'failed', credited: 0, alreadyCompleted: false, message: 'Payment marked as failed.' });
     return;
   }
 
@@ -519,7 +771,8 @@ panelRouter.get('/funds/transactions', async (req, res) => {
   );
 
   const walletTransactions = await req.db.query(
-    `SELECT id, type, amount, balance_before, balance_after, reference_type, reference_id, note, created_at
+    `SELECT id, type, amount, balance_before, balance_after, reference_type, reference_id, note,
+            original_amount, original_currency, exchange_rate, settlement_currency, created_at
      FROM wallet_transactions
      WHERE user_id = ?
      ORDER BY id DESC LIMIT 150`,

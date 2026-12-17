@@ -1,79 +1,99 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Search, ShoppingCart, Code2, Copy, Check, RefreshCw } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
 import { apiFetch } from '@/lib/api';
+import {
+  fetchAndCacheCatalog,
+  getCatalogCacheScope,
+  readCatalogCache,
+  type CachedCategory,
+  type CachedService,
+} from '@/lib/catalogCache';
 import { sanitizeHtml } from '@/utils/sanitizeHtml';
-
-interface ServiceItem {
-  id: number;
-  category_id: number;
-  category_name: string;
-  name: string;
-  description: string;
-  package_type: string;
-  rate_per_1000: number;
-  min_qty: number;
-  max_qty: number;
-  dripfeed_enabled: number;
-  refill_enabled: number;
-  cancel_enabled: number;
-  speed_badge: string;
-}
-
-interface CategoryItem {
-  id: number;
-  name: string;
-}
 
 export function ServicesPage() {
   const { user, formatMoney } = useApp();
   const navigate = useNavigate();
-  const [categories, setCategories] = useState<CategoryItem[]>([]);
-  const [services, setServices] = useState<ServiceItem[]>([]);
+  const cacheScope = getCatalogCacheScope(user?.id);
+  const initialSnap = useMemo(() => readCatalogCache(cacheScope), [cacheScope]);
+
+  const [categories, setCategories] = useState<CachedCategory[]>(() => initialSnap?.categories || []);
+  const [services, setServices] = useState<CachedService[]>(() => initialSnap?.services || []);
   const [selectedCat, setSelectedCat] = useState<number>(0);
   const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 100;
+  const [loading, setLoading] = useState(() => !initialSnap);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
 
-  const loadServices = useCallback(async () => {
-    const endpoint = user ? '/api/panel/services' : '/api/public/services';
+  const loadServices = useCallback(async (background = false) => {
     setError('');
-    setLoading(true);
+    if (background) {
+      setRefreshing(true);
+    } else {
+      setLoading((prev) => (services.length === 0 ? true : prev));
+      setRefreshing(true);
+    }
     try {
-      const data = await apiFetch<{ categories: CategoryItem[]; services: ServiceItem[] }>(endpoint);
-      setCategories(data.categories);
-      setServices(data.services);
+      const snap = await fetchAndCacheCatalog(user?.id);
+      setCategories(snap.categories);
+      setServices(snap.services);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load services.');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  }, [user]);
+  }, [user?.id, services.length]);
 
   useEffect(() => {
-    void loadServices();
-  }, [loadServices]);
-
-  const filtered = services.filter((s) => {
-    if (selectedCat > 0 && s.category_id !== selectedCat) return false;
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      return (
-        s.name.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        String(s.id) === q.trim()
-      );
+    const snap = readCatalogCache(cacheScope);
+    if (snap) {
+      setCategories(snap.categories);
+      setServices(snap.services);
+      setLoading(false);
+      void loadServices(true);
+    } else {
+      void loadServices(false);
     }
-    return true;
-  });
+  }, [cacheScope]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return services.filter((s) => {
+      if (selectedCat > 0 && s.category_id !== selectedCat) return false;
+      if (q) {
+        return (
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          s.category_name.toLowerCase().includes(q) ||
+          String(s.id) === q
+        );
+      }
+      return true;
+    });
+  }, [services, selectedCat, search]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [selectedCat, search]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const pagedServices = useMemo(
+    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [filtered, page]
+  );
 
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Services Catalog</h1>
-          <p className="text-xs text-slate-600 dark:text-slate-400">Live rates per 1,000 units automatically updated from connected providers.</p>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            {filtered.length.toLocaleString()} active services across {categories.length.toLocaleString()} categories · live rates per 1,000 units.
+          </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <div className="relative">
@@ -89,9 +109,9 @@ export function ServicesPage() {
           <select
             value={selectedCat}
             onChange={(e) => setSelectedCat(Number(e.target.value))}
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white"
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-900 dark:text-white max-w-xs"
           >
-            <option value={0}>All Categories</option>
+            <option value={0}>All Categories ({categories.length})</option>
             {categories.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -100,11 +120,11 @@ export function ServicesPage() {
           </select>
           <button
             type="button"
-            disabled={loading}
-            onClick={() => void loadServices()}
+            disabled={refreshing}
+            onClick={() => void loadServices(false)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} /> Refresh
           </button>
         </div>
       </div>
@@ -128,48 +148,44 @@ export function ServicesPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-            {filtered.map((s) => (
-              <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                <td className="p-3.5 font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">#{s.id}</td>
-                <td className="p-3.5">
-                  <div className="font-semibold text-slate-900 dark:text-white">{s.name}</div>
-                  <div className="text-xs text-slate-600 dark:text-slate-400">{s.category_name}</div>
-                  {s.description && <p className="text-xs text-slate-500 mt-1">{s.description}</p>}
-                </td>
-                <td className="p-3.5 text-right font-mono tabular-nums font-semibold text-cyan-700 dark:text-cyan-300">
-                  {formatMoney(s.rate_per_1000, 2)}
-                </td>
-                <td className="p-3.5 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                  {s.min_qty.toLocaleString()} – {s.max_qty.toLocaleString()}
-                </td>
-                <td className="p-3.5">
-                  <div className="flex flex-wrap gap-1">
-                    <span className="rounded-md bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 text-[11px]">
-                      {s.speed_badge}
-                    </span>
-                    {s.refill_enabled === 1 && (
-                      <span className="rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px]">
-                        Refill
-                      </span>
-                    )}
-                    {s.dripfeed_enabled === 1 && (
-                      <span className="rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 px-2 py-0.5 text-[11px]">
-                        Drip-feed
-                      </span>
-                    )}
-                  </div>
-                </td>
-                <td className="p-3.5 text-right">
-                  <button
-                    type="button"
-                    onClick={() => navigate(user ? `/new-order?service=${s.id}` : '/login')}
-                    className="inline-flex items-center gap-1 rounded-lg brand-btn px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0"
-                  >
-                    <ShoppingCart className="h-3.5 w-3.5" /> Order
-                  </button>
+            {loading && pagedServices.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="p-8 text-center text-slate-500 dark:text-slate-400">
+                  Loading active service catalog...
                 </td>
               </tr>
-            ))}
+            ) : (
+              pagedServices.map((s) => (
+                <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                  <td className="p-3.5 font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">#{s.id}</td>
+                  <td className="p-3.5">
+                    <div className="font-semibold text-slate-900 dark:text-white">{s.name}</div>
+                    <div className="text-xs text-slate-600 dark:text-slate-400">{s.category_name}</div>
+                    {s.description && <p className="text-xs text-slate-500 mt-1">{s.description}</p>}
+                  </td>
+                  <td className="p-3.5 text-right font-mono tabular-nums font-semibold text-cyan-700 dark:text-cyan-300">
+                    {formatMoney(s.rate_per_1000, 2)}
+                  </td>
+                  <td className="p-3.5 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                    {s.min_qty.toLocaleString()} – {s.max_qty.toLocaleString()}
+                  </td>
+                  <td className="p-3.5 text-xs text-slate-600 dark:text-slate-400">
+                    <span>{s.speed_badge}</span>
+                    {s.refill_enabled === 1 && <span> · Refill</span>}
+                    {s.dripfeed_enabled === 1 && <span> · Drip-feed</span>}
+                  </td>
+                  <td className="p-3.5 text-right">
+                    <button
+                      type="button"
+                      onClick={() => navigate(user ? `/new-order?service=${s.id}` : '/login')}
+                      className="inline-flex items-center gap-1 rounded-lg brand-btn px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+                    >
+                      <ShoppingCart className="h-3.5 w-3.5" /> Order
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
             {!loading && filtered.length === 0 && (
               <tr>
                 <td colSpan={6} className="p-8 text-center text-slate-500 dark:text-slate-400">
@@ -180,6 +196,33 @@ export function ServicesPage() {
           </tbody>
         </table>
       </div>
+
+      {totalPages > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+          <span className="tabular-nums">
+            Showing {((page - 1) * PAGE_SIZE + 1).toLocaleString()}–{Math.min(page * PAGE_SIZE, filtered.length).toLocaleString()} of {filtered.length.toLocaleString()} services
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <span className="font-mono tabular-nums">Page {page} / {totalPages}</span>
+            <button
+              type="button"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

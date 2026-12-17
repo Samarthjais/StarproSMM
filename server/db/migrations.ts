@@ -1,6 +1,7 @@
 import type { DbClient } from './adapter.js';
 import { nowSqlStr } from './adapter.js';
 import { sha256 } from '../utils/crypto.js';
+import { CURRENCY_PRESETS } from '../services/currencyService.js';
 
 function maskKeyForPrefix(rawKey: string): string {
   const s = rawKey.trim();
@@ -661,6 +662,328 @@ const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 6,
+    name: 'add_funds_catalog_diagnostics_and_service_renaming',
+    up: async (db) => {
+      const isPg = db.dialect === 'postgres';
+
+      if (isPg) {
+        await db.execRaw(`
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_reference TEXT NOT NULL DEFAULT '';
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS proof_image_data TEXT NOT NULL DEFAULT '';
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS failure_reason TEXT NOT NULL DEFAULT '';
+
+          DO $$
+          DECLARE
+            c RECORD;
+          BEGIN
+            FOR c IN
+              SELECT conname
+              FROM pg_constraint
+              WHERE conrelid = 'payments'::regclass
+                AND contype = 'c'
+                AND pg_get_constraintdef(oid) ILIKE '%status%'
+            LOOP
+              EXECUTE format('ALTER TABLE payments DROP CONSTRAINT %I', c.conname);
+            END LOOP;
+          END $$;
+
+          ALTER TABLE payments
+            ADD CONSTRAINT payments_status_check
+            CHECK (status IN ('pending', 'completed', 'rejected', 'failed'));
+
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_fetched_count INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS unavailable_service_count INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_sync_error_at TEXT;
+
+          ALTER TABLE services ADD COLUMN IF NOT EXISTS original_service_name TEXT NOT NULL DEFAULT '';
+          ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_service_name TEXT NOT NULL DEFAULT '';
+
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_payment_reference
+            ON payments(payment_reference) WHERE payment_reference != '';
+          CREATE INDEX IF NOT EXISTS idx_payments_user_status ON payments(user_id, status);
+          CREATE INDEX IF NOT EXISTS idx_services_original_name
+            ON services(LOWER(TRIM(original_service_name)));
+        `);
+      } else {
+        const payMaster = await db.queryOne<{ sql: string }>(
+          "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'"
+        );
+        const payCols = await db.query<{ name: string }>('PRAGMA table_info(payments)');
+        const payHas = new Set(payCols.map((c) => c.name));
+        const needsPayRebuild =
+          !payMaster?.sql?.includes("'failed'") ||
+          !payHas.has('payment_reference') ||
+          !payHas.has('proof_image_data') ||
+          !payHas.has('failure_reason');
+
+        if (needsPayRebuild) {
+          const payRefExpr = payHas.has('payment_reference')
+            ? "CASE WHEN COALESCE(payment_reference, '') = '' THEN 'PAY-' || id ELSE payment_reference END"
+            : "'PAY-' || id";
+          const proofImgExpr = payHas.has('proof_image_data') ? "COALESCE(proof_image_data, '')" : "''";
+          const failReasonExpr = payHas.has('failure_reason') ? "COALESCE(failure_reason, '')" : "''";
+          const gwTypeExpr = payHas.has('gateway_type') ? "COALESCE(gateway_type, 'manual')" : "'manual'";
+          const gwSessExpr = payHas.has('gateway_session_id') ? "COALESCE(gateway_session_id, '')" : "''";
+          const gwPayExpr = payHas.has('gateway_payload') ? "COALESCE(gateway_payload, '')" : "''";
+
+          await db.execRaw(`
+            CREATE TABLE payments_v6 (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              method_id INTEGER REFERENCES payment_methods(id) ON DELETE SET NULL,
+              amount REAL NOT NULL CHECK (amount > 0),
+              bonus_amount REAL NOT NULL DEFAULT 0,
+              fee_amount REAL NOT NULL DEFAULT 0,
+              total_credited REAL NOT NULL DEFAULT 0,
+              transaction_ref TEXT NOT NULL DEFAULT '',
+              proof_note TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'rejected', 'failed')),
+              ip_address TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+              gateway_type TEXT NOT NULL DEFAULT 'manual',
+              gateway_session_id TEXT NOT NULL DEFAULT '',
+              gateway_payload TEXT NOT NULL DEFAULT '',
+              payment_reference TEXT NOT NULL DEFAULT '',
+              proof_image_data TEXT NOT NULL DEFAULT '',
+              failure_reason TEXT NOT NULL DEFAULT ''
+            );
+
+            INSERT INTO payments_v6 (
+              id, user_id, method_id, amount, bonus_amount, fee_amount, total_credited,
+              transaction_ref, proof_note, status, ip_address, created_at, updated_at,
+              gateway_type, gateway_session_id, gateway_payload,
+              payment_reference, proof_image_data, failure_reason
+            )
+            SELECT
+              id, user_id, method_id, amount, bonus_amount, fee_amount, total_credited,
+              transaction_ref, proof_note, status, ip_address, created_at, updated_at,
+              ${gwTypeExpr}, ${gwSessExpr}, ${gwPayExpr},
+              ${payRefExpr}, ${proofImgExpr}, ${failReasonExpr}
+            FROM payments;
+
+            DROP TABLE payments;
+            ALTER TABLE payments_v6 RENAME TO payments;
+
+            CREATE INDEX IF NOT EXISTS idx_payments_gateway_session
+              ON payments(gateway_session_id) WHERE gateway_session_id != '';
+          `);
+        }
+
+        await db.execRaw(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_payment_reference
+            ON payments(payment_reference) WHERE payment_reference != '';
+          CREATE INDEX IF NOT EXISTS idx_payments_user_status ON payments(user_id, status);
+        `);
+
+        const provCols = await db.query<{ name: string }>('PRAGMA table_info(providers)');
+        const provHas = new Set(provCols.map((c) => c.name));
+        if (!provHas.has('last_fetched_count')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN last_fetched_count INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!provHas.has('unavailable_service_count')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN unavailable_service_count INTEGER NOT NULL DEFAULT 0;');
+        }
+        if (!provHas.has('last_sync_error_at')) {
+          await db.execRaw('ALTER TABLE providers ADD COLUMN last_sync_error_at TEXT;');
+        }
+
+        const svcCols = await db.query<{ name: string }>('PRAGMA table_info(services)');
+        const svcHas = new Set(svcCols.map((c) => c.name));
+        if (!svcHas.has('original_service_name')) {
+          await db.execRaw("ALTER TABLE services ADD COLUMN original_service_name TEXT NOT NULL DEFAULT '';");
+        }
+        if (!svcHas.has('custom_service_name')) {
+          await db.execRaw("ALTER TABLE services ADD COLUMN custom_service_name TEXT NOT NULL DEFAULT '';");
+        }
+        await db.execRaw(
+          'CREATE INDEX IF NOT EXISTS idx_services_original_name ON services(LOWER(TRIM(original_service_name)));'
+        );
+      }
+
+      // Backfill payment_reference on any existing payment rows missing one
+      const missingRefPayments = await db.query<{ id: number }>(
+        "SELECT id FROM payments WHERE COALESCE(payment_reference, '') = ''"
+      );
+      for (const p of missingRefPayments) {
+        await db.execute('UPDATE payments SET payment_reference = ? WHERE id = ?', [`PAY-${p.id}`, p.id]);
+      }
+
+      // Backfill original_service_name safely from current display name without overwriting custom names
+      await db.execute(
+        "UPDATE services SET original_service_name = name WHERE COALESCE(original_service_name, '') = ''"
+      );
+    },
+  },
+  {
+    version: 7,
+    name: 'v7_catalog_performance_indexes',
+    up: async (db) => {
+      await db.execRaw(`
+        CREATE INDEX IF NOT EXISTS idx_services_active_category
+          ON services(is_active, category_id, sort_order, id);
+        CREATE INDEX IF NOT EXISTS idx_categories_active_secret
+          ON categories(is_active, is_secret, sort_order, id);
+        CREATE INDEX IF NOT EXISTS idx_provider_mappings_lookup
+          ON provider_service_mappings(provider_id, provider_service_id, is_available);
+      `);
+    },
+  },
+  {
+    version: 8,
+    name: 'multi_currency_add_funds_and_fx_ledger',
+    up: async (db) => {
+      const isPg = db.dialect === 'postgres';
+      const real = isPg ? 'DOUBLE PRECISION' : 'REAL';
+
+      if (isPg) {
+        await db.execRaw(`
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS decimal_places INTEGER NOT NULL DEFAULT 2;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS symbol_position TEXT NOT NULL DEFAULT 'prefix';
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS rate_mode TEXT NOT NULL DEFAULT 'auto';
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS auto_rate ${real} NOT NULL DEFAULT 1;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS manual_rate ${real} NOT NULL DEFAULT 1;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS margin_pct ${real} NOT NULL DEFAULT 0;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS min_deposit ${real} NOT NULL DEFAULT 1;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS max_deposit ${real} NOT NULL DEFAULT 100000;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS deposit_enabled INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE currencies ADD COLUMN IF NOT EXISTS rate_updated_at TEXT;
+
+          ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS supported_currencies TEXT NOT NULL DEFAULT '';
+
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS original_amount ${real};
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS original_currency TEXT NOT NULL DEFAULT 'USD';
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS exchange_rate ${real} NOT NULL DEFAULT 1;
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS converted_amount ${real};
+          ALTER TABLE payments ADD COLUMN IF NOT EXISTS settlement_currency TEXT NOT NULL DEFAULT 'USD';
+
+          ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS original_amount ${real};
+          ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS original_currency TEXT NOT NULL DEFAULT 'USD';
+          ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS exchange_rate ${real} NOT NULL DEFAULT 1;
+          ALTER TABLE wallet_transactions ADD COLUMN IF NOT EXISTS settlement_currency TEXT NOT NULL DEFAULT 'USD';
+        `);
+      } else {
+        const curCols = new Set(
+          (await db.query<{ name: string }>('PRAGMA table_info(currencies)')).map((c) => c.name)
+        );
+        const curAddSql: Array<[string, string]> = [
+          ['name', "ALTER TABLE currencies ADD COLUMN name TEXT NOT NULL DEFAULT '';"],
+          ['decimal_places', 'ALTER TABLE currencies ADD COLUMN decimal_places INTEGER NOT NULL DEFAULT 2;'],
+          ['symbol_position', "ALTER TABLE currencies ADD COLUMN symbol_position TEXT NOT NULL DEFAULT 'prefix';"],
+          ['rate_mode', "ALTER TABLE currencies ADD COLUMN rate_mode TEXT NOT NULL DEFAULT 'auto';"],
+          ['auto_rate', 'ALTER TABLE currencies ADD COLUMN auto_rate REAL NOT NULL DEFAULT 1;'],
+          ['manual_rate', 'ALTER TABLE currencies ADD COLUMN manual_rate REAL NOT NULL DEFAULT 1;'],
+          ['margin_pct', 'ALTER TABLE currencies ADD COLUMN margin_pct REAL NOT NULL DEFAULT 0;'],
+          ['min_deposit', 'ALTER TABLE currencies ADD COLUMN min_deposit REAL NOT NULL DEFAULT 1;'],
+          ['max_deposit', 'ALTER TABLE currencies ADD COLUMN max_deposit REAL NOT NULL DEFAULT 100000;'],
+          ['deposit_enabled', 'ALTER TABLE currencies ADD COLUMN deposit_enabled INTEGER NOT NULL DEFAULT 1;'],
+          ['rate_updated_at', 'ALTER TABLE currencies ADD COLUMN rate_updated_at TEXT;'],
+        ];
+        for (const [col, sql] of curAddSql) {
+          if (!curCols.has(col)) await db.execRaw(sql);
+        }
+
+        const pmCols = new Set(
+          (await db.query<{ name: string }>('PRAGMA table_info(payment_methods)')).map((c) => c.name)
+        );
+        if (!pmCols.has('supported_currencies')) {
+          await db.execRaw("ALTER TABLE payment_methods ADD COLUMN supported_currencies TEXT NOT NULL DEFAULT '';");
+        }
+
+        const payCols = new Set(
+          (await db.query<{ name: string }>('PRAGMA table_info(payments)')).map((c) => c.name)
+        );
+        const payAddSql: Array<[string, string]> = [
+          ['original_amount', 'ALTER TABLE payments ADD COLUMN original_amount REAL;'],
+          ['original_currency', "ALTER TABLE payments ADD COLUMN original_currency TEXT NOT NULL DEFAULT 'USD';"],
+          ['exchange_rate', 'ALTER TABLE payments ADD COLUMN exchange_rate REAL NOT NULL DEFAULT 1;'],
+          ['converted_amount', 'ALTER TABLE payments ADD COLUMN converted_amount REAL;'],
+          ['settlement_currency', "ALTER TABLE payments ADD COLUMN settlement_currency TEXT NOT NULL DEFAULT 'USD';"],
+        ];
+        for (const [col, sql] of payAddSql) {
+          if (!payCols.has(col)) await db.execRaw(sql);
+        }
+
+        const wtCols = new Set(
+          (await db.query<{ name: string }>('PRAGMA table_info(wallet_transactions)')).map((c) => c.name)
+        );
+        const wtAddSql: Array<[string, string]> = [
+          ['original_amount', 'ALTER TABLE wallet_transactions ADD COLUMN original_amount REAL;'],
+          ['original_currency', "ALTER TABLE wallet_transactions ADD COLUMN original_currency TEXT NOT NULL DEFAULT 'USD';"],
+          ['exchange_rate', 'ALTER TABLE wallet_transactions ADD COLUMN exchange_rate REAL NOT NULL DEFAULT 1;'],
+          ['settlement_currency', "ALTER TABLE wallet_transactions ADD COLUMN settlement_currency TEXT NOT NULL DEFAULT 'USD';"],
+        ];
+        for (const [col, sql] of wtAddSql) {
+          if (!wtCols.has(col)) await db.execRaw(sql);
+        }
+      }
+
+      const now = nowSqlStr();
+      const coreCodes = new Set(['INR', 'USD', 'EUR', 'GBP', 'AED', 'BDT', 'PKR', 'NPR']);
+      for (const preset of CURRENCY_PRESETS) {
+        if (!coreCodes.has(preset.code)) continue;
+        await db.execute(
+          `INSERT INTO currencies (
+             code, name, symbol, decimal_places, symbol_position,
+             rate_to_usd, rate_mode, auto_rate, manual_rate, margin_pct,
+             min_deposit, max_deposit, deposit_enabled, is_default, is_active, rate_updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, 1, ?)
+           ON CONFLICT (code) DO UPDATE SET
+             name = CASE WHEN COALESCE(currencies.name, '') = '' THEN excluded.name ELSE currencies.name END,
+             min_deposit = CASE WHEN currencies.min_deposit <= 1 THEN excluded.min_deposit ELSE currencies.min_deposit END,
+             max_deposit = CASE WHEN currencies.max_deposit = 100000 THEN excluded.max_deposit ELSE currencies.max_deposit END,
+             auto_rate = CASE WHEN currencies.auto_rate = 1 AND excluded.code != 'USD' THEN currencies.rate_to_usd ELSE currencies.auto_rate END,
+             manual_rate = CASE WHEN currencies.manual_rate = 1 AND excluded.code != 'USD' THEN currencies.rate_to_usd ELSE currencies.manual_rate END`,
+          [
+            preset.code,
+            preset.name,
+            preset.symbol,
+            preset.decimal_places,
+            preset.symbol_position,
+            preset.initial_rate_to_usd,
+            preset.code === 'USD' ? 'manual' : 'auto',
+            preset.initial_rate_to_usd,
+            preset.initial_rate_to_usd,
+            preset.min_deposit,
+            preset.max_deposit,
+            preset.code === 'INR' ? 1 : 0,
+            now,
+          ]
+        );
+      }
+
+      // Ensure INR is set as the default currency cleanly
+      await db.execute("UPDATE currencies SET is_default = CASE WHEN code = 'INR' THEN 1 ELSE 0 END, is_active = CASE WHEN code = 'INR' THEN 1 ELSE is_active END, deposit_enabled = CASE WHEN code = 'INR' THEN 1 ELSE deposit_enabled END");
+      await db.execute(
+        "INSERT INTO settings (key, value) VALUES ('default_currency', 'INR') ON CONFLICT(key) DO UPDATE SET value = 'INR'"
+      );
+      await db.execute(
+        "INSERT INTO settings (key, value) VALUES ('exchange_rate_provider', 'open_er_api') ON CONFLICT(key) DO NOTHING"
+      );
+
+      // Backfill legacy payment and wallet_transaction records cleanly in USD base currency
+      await db.execute(
+        `UPDATE payments
+         SET original_amount = amount,
+             converted_amount = amount,
+             original_currency = 'USD',
+             settlement_currency = 'USD',
+             exchange_rate = 1
+         WHERE original_amount IS NULL`
+      );
+      await db.execute(
+        `UPDATE wallet_transactions
+         SET original_amount = amount,
+             original_currency = 'USD',
+             settlement_currency = 'USD',
+             exchange_rate = 1
+         WHERE original_amount IS NULL`
+      );
+    },
+  },
 ];
 
 export async function runMigrations(db: DbClient): Promise<void> {
@@ -691,5 +1014,14 @@ export async function runMigrations(db: DbClient): Promise<void> {
     }
   };
 
-  await db.transaction(executeMigrations);
+  if (db.dialect === 'sqlite') {
+    await db.execRaw('PRAGMA foreign_keys = OFF;');
+    try {
+      await db.transaction(executeMigrations);
+    } finally {
+      await db.execRaw('PRAGMA foreign_keys = ON;');
+    }
+  } else {
+    await db.transaction(executeMigrations);
+  }
 }

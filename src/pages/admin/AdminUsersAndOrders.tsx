@@ -14,8 +14,16 @@ import {
   Eye,
   ExternalLink,
   Search,
+  Tag,
+  Layers,
+  RotateCcw,
+  Activity,
+  AlertTriangle,
+  Wrench,
+  CheckCircle2,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { invalidateCatalogCache } from '@/lib/catalogCache';
 import { StatusBadge } from '@/components/StatusBadge';
 import { useApp } from '@/context/AppContext';
 import { toSafeExternalUrl } from '@/utils/safeUrl';
@@ -323,15 +331,68 @@ export function AdminUsersTab() {
   );
 }
 
+interface SameNameGroup {
+  normalized_name: string;
+  original_service_name: string;
+  count: number;
+  services: Array<{
+    id: number;
+    category_id: number;
+    provider_id: number | null;
+    provider_service_id: string | null;
+    name: string;
+    original_service_name: string;
+    custom_service_name: string;
+    rate_per_1000: number;
+    provider_rate: number;
+    is_active: number;
+    category_name: string;
+    provider_name: string | null;
+  }>;
+}
+
+function escapeRegExpClient(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function AdminServicesTab() {
   const [categories, setCategories] = useState<Array<Record<string, unknown>>>([]);
   const [services, setServices] = useState<Array<Record<string, unknown>>>([]);
+  const [sameNameGroups, setSameNameGroups] = useState<SameNameGroup[]>([]);
   const [catName, setCatName] = useState('');
   const [providers, setProviders] = useState<Array<Record<string, unknown>>>([]);
   const [search, setSearch] = useState('');
   const [filterCat, setFilterCat] = useState<string>('all');
+  const [filterProvider, setFilterProvider] = useState<string>('all');
+  const [viewSection, setViewSection] = useState<'catalog' | 'same_name'>('catalog');
+  const [selectedServiceIds, setSelectedServiceIds] = useState<Set<number>>(new Set());
+  const [svcPage, setSvcPage] = useState(1);
+  const [svcPageSize, setSvcPageSize] = useState(50);
   const [syncingAll, setSyncingAll] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Individual service name editor modal
+  const [nameEditor, setNameEditor] = useState<{
+    id: number;
+    currentName: string;
+    originalName: string;
+    customName: string;
+    providerName: string;
+    providerServiceId: string;
+  } | null>(null);
+  const [savingName, setSavingName] = useState(false);
+
+  // Bulk rename modal
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkMode, setBulkMode] = useState<'set_common' | 'find_replace' | 'prefix_suffix' | 'restore_original'>('find_replace');
+  const [bulkCommonName, setBulkCommonName] = useState('');
+  const [bulkFind, setBulkFind] = useState('');
+  const [bulkReplace, setBulkReplace] = useState('');
+  const [bulkCaseSensitive, setBulkCaseSensitive] = useState(false);
+  const [bulkPrefix, setBulkPrefix] = useState('');
+  const [bulkSuffix, setBulkSuffix] = useState('');
+  const [savingBulk, setSavingBulk] = useState(false);
+
   const [svcForm, setSvcForm] = useState({
     category_id: 0,
     provider_id: '',
@@ -364,14 +425,16 @@ export function AdminServicesTab() {
 
   async function load() {
     try {
-      const [c, s, p] = await Promise.all([
+      const [c, s, p, g] = await Promise.all([
         apiFetch<{ categories: typeof categories }>('/api/admin/categories'),
         apiFetch<{ services: typeof services }>('/api/admin/services'),
         apiFetch<{ providers: typeof providers }>('/api/admin/providers').catch(() => ({ providers: [] })),
+        apiFetch<{ groups: SameNameGroup[] }>('/api/admin/services/same-name-groups').catch(() => ({ groups: [] })),
       ]);
       setCategories(c.categories);
       setServices(s.services);
       setProviders(p.providers);
+      setSameNameGroups(g.groups);
       if (c.categories[0] && svcForm.category_id === 0) {
         setSvcForm((prev) => ({ ...prev, category_id: Number(c.categories[0].id) }));
       }
@@ -390,6 +453,7 @@ export function AdminServicesTab() {
     try {
       await apiFetch('/api/admin/categories', { method: 'POST', body: JSON.stringify({ name: catName }) });
       setCatName('');
+      invalidateCatalogCache();
       setFeedback({ ok: true, text: 'Category created.' });
       await load();
     } catch (err) {
@@ -416,6 +480,7 @@ export function AdminServicesTab() {
         }),
       });
       setSvcForm((prev) => ({ ...prev, name: '', description: '', provider_service_id: '' }));
+      invalidateCatalogCache();
       setFeedback({ ok: true, text: 'Service created.' });
       await load();
     } catch (err) {
@@ -439,11 +504,74 @@ export function AdminServicesTab() {
           sync_price: editSvc.sync_price,
         }),
       });
+      invalidateCatalogCache();
       setFeedback({ ok: true, text: `Service #${editSvc.id} pricing updated.` });
       setEditSvc(null);
       await load();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to update pricing.' });
+    }
+  }
+
+  async function saveIndividualName(restoreOriginal: boolean) {
+    if (!nameEditor) return;
+    setSavingName(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ name: string; original_service_name: string }>(`/api/admin/services/${nameEditor.id}/name`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          custom_service_name: restoreOriginal ? '' : nameEditor.customName,
+          restore_original: restoreOriginal,
+        }),
+      });
+      invalidateCatalogCache();
+      setFeedback({
+        ok: true,
+        text: restoreOriginal
+          ? `Service #${nameEditor.id} restored to original name "${res.original_service_name}".`
+          : `Service #${nameEditor.id} renamed to "${res.name}" (provider ID preserved).`,
+      });
+      setNameEditor(null);
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to save service name.' });
+    } finally {
+      setSavingName(false);
+    }
+  }
+
+  async function applyBulkRename(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedServiceIds.size === 0) return;
+    setSavingBulk(true);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{ updated_count: number }>('/api/admin/services/bulk-rename', {
+        method: 'POST',
+        body: JSON.stringify({
+          service_ids: Array.from(selectedServiceIds),
+          mode: bulkMode,
+          common_name: bulkCommonName,
+          find_text: bulkFind,
+          replace_text: bulkReplace,
+          case_sensitive: bulkCaseSensitive,
+          prefix: bulkPrefix,
+          suffix: bulkSuffix,
+        }),
+      });
+      invalidateCatalogCache();
+      setFeedback({
+        ok: true,
+        text: `Bulk rename applied to ${res.updated_count} service(s). Original provider names and provider service IDs were preserved.`,
+      });
+      setBulkOpen(false);
+      setSelectedServiceIds(new Set());
+      await load();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to apply bulk rename.' });
+    } finally {
+      setSavingBulk(false);
     }
   }
 
@@ -454,6 +582,7 @@ export function AdminServicesTab() {
         method: 'PUT',
         body: JSON.stringify({ custom_price_locked: !locked }),
       });
+      invalidateCatalogCache();
       await load();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to toggle price lock.' });
@@ -467,6 +596,7 @@ export function AdminServicesTab() {
         method: 'PUT',
         body: JSON.stringify({ is_active: !active }),
       });
+      invalidateCatalogCache();
       await load();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Unable to update service.' });
@@ -477,6 +607,7 @@ export function AdminServicesTab() {
     setFeedback(null);
     try {
       await apiFetch(`/api/admin/services/${id}`, { method: 'DELETE' });
+      invalidateCatalogCache();
       setFeedback({ ok: true, text: `Service #${id} deleted.` });
       await load();
     } catch (err) {
@@ -495,6 +626,7 @@ export function AdminServicesTab() {
         services_disabled: number;
         errors: string[];
       }>('/api/admin/providers/sync-all', { method: 'POST' });
+      invalidateCatalogCache();
       setFeedback({
         ok: res.errors.length === 0,
         text: `Synced ${res.synced_providers} permitted provider(s): ${res.services_updated} updated, ${res.services_imported} new imported, ${res.services_disabled} missing disabled.${
@@ -513,15 +645,118 @@ export function AdminServicesTab() {
     const q = search.trim().toLowerCase();
     return services.filter((s) => {
       if (filterCat !== 'all' && String(s.category_id) !== filterCat) return false;
+      if (filterProvider === 'manual' && s.provider_id) return false;
+      if (filterProvider !== 'all' && filterProvider !== 'manual' && String(s.provider_id || '') !== filterProvider) {
+        return false;
+      }
       if (!q) return true;
       return (
         String(s.name).toLowerCase().includes(q) ||
+        String(s.original_service_name || '').toLowerCase().includes(q) ||
+        String(s.custom_service_name || '').toLowerCase().includes(q) ||
         String(s.category_name).toLowerCase().includes(q) ||
         String(s.provider_name || '').toLowerCase().includes(q) ||
+        String(s.provider_service_id || '').toLowerCase().includes(q) ||
         String(s.id) === q
       );
     });
-  }, [services, search, filterCat]);
+  }, [services, search, filterCat, filterProvider]);
+
+  useEffect(() => {
+    setSvcPage(1);
+  }, [search, filterCat, filterProvider, svcPageSize]);
+
+  const totalSvcPages = Math.max(1, Math.ceil(filteredServices.length / svcPageSize));
+  const pagedServices = useMemo(
+    () => filteredServices.slice((svcPage - 1) * svcPageSize, svcPage * svcPageSize),
+    [filteredServices, svcPage, svcPageSize]
+  );
+
+  function toggleRowSelection(id: number) {
+    setSelectedServiceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectVisible() {
+    const visibleIds = pagedServices.map((s) => Number(s.id));
+    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedServiceIds.has(id));
+    setSelectedServiceIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function selectAllFilteredMatches() {
+    const ids = filteredServices.slice(0, 2000).map((s) => Number(s.id));
+    setSelectedServiceIds(new Set(ids));
+  }
+
+  function selectAllInCategory(categoryId: string) {
+    if (!categoryId || categoryId === 'all') return;
+    const ids = services.filter((s) => String(s.category_id) === categoryId).slice(0, 2000).map((s) => Number(s.id));
+    setSelectedServiceIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+  }
+
+  function selectAllFromProvider(providerId: string) {
+    if (!providerId || providerId === 'all') return;
+    const ids = services
+      .filter((s) => (providerId === 'manual' ? !s.provider_id : String(s.provider_id || '') === providerId))
+      .slice(0, 2000)
+      .map((s) => Number(s.id));
+    setSelectedServiceIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+  }
+
+  const bulkPreviewRows = useMemo(() => {
+    const selected = services.filter((s) => selectedServiceIds.has(Number(s.id)));
+    const findRegex =
+      bulkMode === 'find_replace' && bulkFind
+        ? new RegExp(escapeRegExpClient(bulkFind), bulkCaseSensitive ? 'g' : 'gi')
+        : null;
+    return selected.map((s) => {
+      const id = Number(s.id);
+      const current = String(s.name);
+      const original = String(s.original_service_name || s.name);
+      let next = current;
+      if (bulkMode === 'set_common') {
+        next = bulkCommonName.trim();
+      } else if (bulkMode === 'find_replace' && findRegex) {
+        next = current.replace(findRegex, bulkReplace).replace(/\s+/g, ' ').trim();
+      } else if (bulkMode === 'prefix_suffix') {
+        next = `${bulkPrefix}${current}${bulkSuffix}`.trim();
+      } else if (bulkMode === 'restore_original') {
+        next = original;
+      }
+      return {
+        id,
+        original,
+        current,
+        next,
+        providerName: String(s.provider_name || 'Manual'),
+        providerServiceId: String(s.provider_service_id || '-'),
+        valid: next.length >= 2 && next.length <= 200,
+      };
+    });
+  }, [services, selectedServiceIds, bulkMode, bulkCommonName, bulkFind, bulkReplace, bulkCaseSensitive, bulkPrefix, bulkSuffix]);
+
+  const allVisibleSelected =
+    pagedServices.length > 0 && pagedServices.every((s) => selectedServiceIds.has(Number(s.id)));
 
   return (
     <div className="space-y-6">
@@ -726,146 +961,692 @@ export function AdminServicesTab() {
         </form>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search ID, service, provider..."
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 w-60 text-slate-900 dark:text-white"
-          />
-          <select
-            value={filterCat}
-            onChange={(e) => setFilterCat(e.target.value)}
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-slate-900 dark:text-white"
-          >
-            <option value="all">All Categories ({categories.length})</option>
-            {categories.map((c) => (
-              <option key={String(c.id)} value={String(c.id)}>
-                {String(c.name)}
-              </option>
-            ))}
-          </select>
+      {/* Individual Service Name Editor Modal */}
+      {nameEditor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 space-y-4 text-xs shadow-xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Edit Customer-Facing Service Name (#{nameEditor.id})
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Routing IDs remain untouched: {nameEditor.providerName} • Provider Service #{nameEditor.providerServiceId}
+                </p>
+              </div>
+              <button type="button" onClick={() => setNameEditor(null)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 space-y-1">
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Original Provider Service Name (Read-only)</div>
+              <div className="font-mono text-slate-900 dark:text-slate-100">{nameEditor.originalName}</div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Customer-Facing Service Name
+              </label>
+              <input
+                value={nameEditor.customName}
+                onChange={(e) => setNameEditor({ ...nameEditor, customName: e.target.value })}
+                placeholder="Enter customer display name..."
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-3 space-y-1">
+              <div className="text-[11px] font-medium text-cyan-700 dark:text-cyan-300">Live Customer Preview (New Order)</div>
+              <div className="font-semibold text-slate-900 dark:text-white">
+                #{nameEditor.id} — {nameEditor.customName.trim() || nameEditor.originalName}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                disabled={savingName}
+                onClick={() => void saveIndividualName(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Restore Original Name
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNameEditor(null)}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={savingName || nameEditor.customName.trim().length < 2}
+                  onClick={() => void saveIndividualName(false)}
+                  className="rounded-xl brand-btn px-4 py-2 font-semibold text-white disabled:opacity-50"
+                >
+                  {savingName ? 'Saving...' : 'Save Name'}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
-        <button
-          type="button"
-          disabled={syncingAll}
-          onClick={() => void refreshFromPermittedProviders()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
-          {syncingAll ? 'Syncing Providers...' : 'Refresh Synced Services'}
-        </button>
+      )}
+
+      {/* Bulk Rename Drawer / Modal */}
+      {bulkOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <form onSubmit={applyBulkRename} className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 space-y-4 text-xs shadow-xl">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Bulk Edit Service Names ({bulkPreviewRows.length} selected)
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Original provider names & provider service IDs are preserved safely inside a single transaction.
+                </p>
+              </div>
+              <button type="button" onClick={() => setBulkOpen(false)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'find_replace', label: 'Find & Replace' },
+                  { id: 'prefix_suffix', label: 'Add Prefix / Suffix' },
+                  { id: 'set_common', label: 'Apply One Common Name' },
+                  { id: 'restore_original', label: 'Restore Original Names' },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setBulkMode(m.id)}
+                  className={`rounded-lg px-3 py-1.5 font-medium ${
+                    bulkMode === m.id
+                      ? 'brand-btn text-white'
+                      : 'border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {bulkMode === 'find_replace' && (
+              <div className="grid sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-1">Find word / phrase</label>
+                  <input
+                    required
+                    value={bulkFind}
+                    onChange={(e) => setBulkFind(e.target.value)}
+                    placeholder="e.g. [HQ] or Server 1"
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-1">Replace with</label>
+                  <input
+                    value={bulkReplace}
+                    onChange={(e) => setBulkReplace(e.target.value)}
+                    placeholder="e.g. StarPro VIP (or blank to remove)"
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={bulkCaseSensitive}
+                      onChange={(e) => setBulkCaseSensitive(e.target.checked)}
+                    />
+                    Case-sensitive match
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {bulkMode === 'prefix_suffix' && (
+              <div className="grid sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-1">Prefix (added before name)</label>
+                  <input
+                    value={bulkPrefix}
+                    onChange={(e) => setBulkPrefix(e.target.value)}
+                    placeholder="e.g. [Fast] "
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-1">Suffix (added after name)</label>
+                  <input
+                    value={bulkSuffix}
+                    onChange={(e) => setBulkSuffix(e.target.value)}
+                    placeholder="e.g.  [Non-Drop]"
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+            )}
+
+            {bulkMode === 'set_common' && (
+              <div>
+                <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-1">
+                  New Customer-Facing Name (applied to all {bulkPreviewRows.length} selected services)
+                </label>
+                <input
+                  required
+                  value={bulkCommonName}
+                  onChange={(e) => setBulkCommonName(e.target.value)}
+                  placeholder="Enter shared display name..."
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                />
+              </div>
+            )}
+
+            {bulkMode === 'restore_original' && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-300">
+                All selected services will revert their customer-facing display name back to their original provider name.
+              </div>
+            )}
+
+            {/* Live Preview Table */}
+            <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400">
+                  <tr>
+                    <th className="p-2.5">ID</th>
+                    <th className="p-2.5">Provider / Remote</th>
+                    <th className="p-2.5">Original Name</th>
+                    <th className="p-2.5">Current Display Name</th>
+                    <th className="p-2.5">New Preview Name</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                  {bulkPreviewRows.map((row) => (
+                    <tr key={row.id}>
+                      <td className="p-2.5 font-mono text-slate-500">#{row.id}</td>
+                      <td className="p-2.5 text-slate-600 dark:text-slate-400">
+                        {row.providerName} (#{row.providerServiceId})
+                      </td>
+                      <td className="p-2.5 text-slate-500 dark:text-slate-400 max-w-[180px] truncate" title={row.original}>
+                        {row.original}
+                      </td>
+                      <td className="p-2.5 text-slate-700 dark:text-slate-300 max-w-[180px] truncate" title={row.current}>
+                        {row.current}
+                      </td>
+                      <td className={`p-2.5 font-semibold max-w-[220px] truncate ${row.valid ? 'text-cyan-700 dark:text-cyan-300' : 'text-rose-600 dark:text-rose-400'}`} title={row.next}>
+                        {row.next || '(invalid: too short)'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setBulkOpen(false)}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2 text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingBulk || bulkPreviewRows.some((r) => !r.valid)}
+                className="rounded-xl brand-btn px-4 py-2 font-semibold text-white disabled:opacity-50"
+              >
+                {savingBulk ? 'Applying Changes...' : `Confirm & Save ${bulkPreviewRows.length} Change(s)`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* View Switcher & Filters */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setViewSection('catalog')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold transition ${
+                viewSection === 'catalog'
+                  ? 'brand-btn text-white'
+                  : 'border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Tag className="h-3.5 w-3.5" /> Catalog & Bulk Name Editor ({services.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewSection('same_name')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 font-semibold transition ${
+                viewSection === 'same_name'
+                  ? 'brand-btn text-white'
+                  : 'border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" /> Same-Name Services ({sameNameGroups.length} groups)
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedServiceIds.size > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setBulkOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl brand-btn px-3.5 py-2 font-semibold text-white whitespace-nowrap shrink-0"
+                >
+                  <Edit3 className="h-3.5 w-3.5" /> Bulk Edit Names ({selectedServiceIds.size})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedServiceIds(new Set())}
+                  className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Clear Selection
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              disabled={syncingAll}
+              onClick={() => void refreshFromPermittedProviders()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+              {syncingAll ? 'Syncing Providers...' : 'Refresh Synced Services'}
+            </button>
+          </div>
+        </div>
+
+        {viewSection === 'catalog' && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search ID, original/custom name, provider..."
+                className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-8 pr-3 py-2 w-64 text-slate-900 dark:text-white"
+              />
+            </div>
+            <select
+              value={filterCat}
+              onChange={(e) => setFilterCat(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+            >
+              <option value="all">All Categories ({categories.length})</option>
+              {categories.map((c) => (
+                <option key={String(c.id)} value={String(c.id)}>
+                  {String(c.name)}
+                </option>
+              ))}
+            </select>
+            {filterCat !== 'all' && (
+              <button
+                type="button"
+                onClick={() => selectAllInCategory(filterCat)}
+                className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-[11px] font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20"
+              >
+                Select All in Category
+              </button>
+            )}
+            <select
+              value={filterProvider}
+              onChange={(e) => setFilterProvider(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+            >
+              <option value="all">All Providers ({providers.length})</option>
+              <option value="manual">Manual / No Provider</option>
+              {providers.map((p) => (
+                <option key={String(p.id)} value={String(p.id)}>
+                  {String(p.name)}
+                </option>
+              ))}
+            </select>
+            {filterProvider !== 'all' && (
+              <button
+                type="button"
+                onClick={() => selectAllFromProvider(filterProvider)}
+                className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2 text-[11px] font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20"
+              >
+                Select All from Provider
+              </button>
+            )}
+            {filteredServices.length > 0 && (
+              <button
+                type="button"
+                onClick={selectAllFilteredMatches}
+                className="rounded-xl border border-slate-300 dark:border-slate-700 px-2.5 py-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                Select All Filtered ({Math.min(filteredServices.length, 2000).toLocaleString()})
+              </button>
+            )}
+            <select
+              value={svcPageSize}
+              onChange={(e) => setSvcPageSize(Number(e.target.value))}
+              aria-label="Rows per page"
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-slate-900 dark:text-white ml-auto"
+            >
+              <option value={50}>50 / page</option>
+              <option value={100}>100 / page</option>
+              <option value={200}>200 / page</option>
+            </select>
+          </div>
+        )}
       </div>
 
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
-            <tr>
-              <th className="p-3">ID</th>
-              <th className="p-3">Service</th>
-              <th className="p-3">Source Provider</th>
-              <th className="p-3 text-right">Cost / 1K</th>
-              <th className="p-3 text-right">Retail / 1K</th>
-              <th className="p-3">Status</th>
-              <th className="p-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-            {filteredServices.map((s) => (
-              <tr key={String(s.id)} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                <td className="p-3 font-mono tabular-nums text-slate-500 dark:text-slate-400">#{String(s.id)}</td>
-                <td className="p-3">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">{String(s.name)}</div>
-                  <div className="text-slate-600 dark:text-slate-400">
-                    {String(s.category_name)} • {String(s.package_type)} • Min/Max:{' '}
-                    <span className="tabular-nums">{Number(s.min_qty).toLocaleString()}–{Number(s.max_qty).toLocaleString()}</span>
-                  </div>
-                </td>
-                <td className="p-3">
-                  {s.provider_name ? (
+      {viewSection === 'same_name' ? (
+        <div className="space-y-4">
+          {sameNameGroups.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              No duplicate original provider service names currently exist across your catalog.
+            </div>
+          ) : (
+            sameNameGroups.map((group) => {
+              const allGroupSelected = group.services.every((s) => selectedServiceIds.has(s.id));
+              return (
+                <div
+                  key={group.normalized_name}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="text-cyan-700 dark:text-cyan-300 font-medium">{String(s.provider_name)}</span>
-                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        Remote #{String(s.provider_service_id || '-')} •{' '}
-                        {Number(s.custom_price_locked) === 1
-                          ? 'Price Locked'
-                          : Number(s.sync_price) === 1
-                          ? s.margin_type === 'fixed'
-                            ? `Fixed +$${Number(s.fixed_margin || 0).toFixed(2)}`
-                            : `Auto (+${Number(s.markup_pct || 0)}%)`
-                          : 'Manual price'}
+                      <div className="font-bold text-sm text-slate-900 dark:text-white">
+                        Original Provider Name: "{group.original_service_name}"
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {group.count} separate services share this original name — never merged or deleted.
                       </div>
                     </div>
-                  ) : (
-                    <span className="text-slate-500">Manual</span>
-                  )}
-                </td>
-                <td className="p-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  ${Number(s.provider_rate || 0).toFixed(4)}
-                </td>
-                <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
-                  ${Number(s.rate_per_1000).toFixed(4)}
-                </td>
-                <td className="p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedServiceIds((prev) => {
+                            const next = new Set(prev);
+                            if (allGroupSelected) {
+                              for (const s of group.services) next.delete(s.id);
+                            } else {
+                              for (const s of group.services) next.add(s.id);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {allGroupSelected ? 'Deselect Group' : 'Select All Matching'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedServiceIds(new Set(group.services.map((s) => s.id)));
+                          setBulkMode('set_common');
+                          setBulkCommonName(group.original_service_name);
+                          setBulkOpen(true);
+                        }}
+                        className="rounded-xl brand-btn px-3 py-1.5 font-semibold text-white"
+                      >
+                        Apply Common Name to Group
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                        <tr>
+                          <th className="p-2.5 w-8"></th>
+                          <th className="p-2.5">Internal ID</th>
+                          <th className="p-2.5">Provider / Remote ID</th>
+                          <th className="p-2.5">Category</th>
+                          <th className="p-2.5 text-right">Rate / 1K</th>
+                          <th className="p-2.5">Customer-Facing Name</th>
+                          <th className="p-2.5 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                        {group.services.map((s) => {
+                          const checked = selectedServiceIds.has(s.id);
+                          return (
+                            <tr key={s.id} className={checked ? 'bg-indigo-500/10' : ''}>
+                              <td className="p-2.5">
+                                <button type="button" onClick={() => toggleRowSelection(s.id)} className="text-cyan-600 dark:text-cyan-400">
+                                  {checked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 text-slate-400" />}
+                                </button>
+                              </td>
+                              <td className="p-2.5 font-mono text-slate-600 dark:text-slate-300">#{s.id}</td>
+                              <td className="p-2.5">
+                                <span className="font-medium text-cyan-700 dark:text-cyan-300">{s.provider_name || 'Manual'}</span>
+                                <span className="ml-1.5 font-mono text-[11px] text-slate-500">#{s.provider_service_id || '-'}</span>
+                              </td>
+                              <td className="p-2.5 text-slate-700 dark:text-slate-300">{s.category_name}</td>
+                              <td className="p-2.5 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
+                                ${Number(s.rate_per_1000).toFixed(4)}
+                              </td>
+                              <td className="p-2.5 font-semibold text-slate-900 dark:text-slate-100">{s.name}</td>
+                              <td className="p-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setNameEditor({
+                                      id: s.id,
+                                      currentName: s.name,
+                                      originalName: s.original_service_name || s.name,
+                                      customName: s.custom_service_name || s.name,
+                                      providerName: s.provider_name || 'Manual',
+                                      providerServiceId: s.provider_service_id || '-',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <Edit3 className="h-3 w-3 text-cyan-600 dark:text-cyan-400" /> Edit Separately
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+              <tr>
+                <th className="p-3 w-8">
                   <button
                     type="button"
-                    onClick={() => void toggleService(Number(s.id), Boolean(s.is_active))}
-                    className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                      s.is_active ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                    }`}
+                    onClick={toggleSelectVisible}
+                    title={allVisibleSelected ? 'Deselect visible' : 'Select all visible'}
+                    className="text-cyan-600 dark:text-cyan-400"
                   >
-                    {s.is_active ? 'Active' : 'Disabled'}
+                    {allVisibleSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 text-slate-400" />}
                   </button>
-                </td>
-                <td className="p-3 text-right">
-                  <div className="inline-flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void togglePriceLock(Number(s.id), Number(s.custom_price_locked) === 1)}
-                      title={Number(s.custom_price_locked) === 1 ? 'Unlock Selling Price' : 'Lock Selling Price'}
-                      className={`${
-                        Number(s.custom_price_locked) === 1 ? 'text-amber-600 dark:text-amber-300' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
-                      }`}
-                    >
-                      {Number(s.custom_price_locked) === 1 ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditSvc({
-                          id: Number(s.id),
-                          name: String(s.name),
-                          rate_per_1000: String(s.rate_per_1000),
-                          margin_type: s.margin_type === 'fixed' ? 'fixed' : 'percentage',
-                          markup_pct: String(s.markup_pct ?? 25),
-                          fixed_margin: String(s.fixed_margin ?? 0),
-                          custom_price_locked: Number(s.custom_price_locked) === 1,
-                          sync_price: Number(s.sync_price ?? 1) === 1,
-                        })
-                      }
-                      title="Edit Service Pricing"
-                      className="text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
-                    <button type="button" onClick={() => void deleteService(Number(s.id))} className="text-rose-600 dark:text-rose-400 hover:text-rose-500 dark:hover:text-rose-300">
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                </td>
+                </th>
+                <th className="p-3">ID</th>
+                <th className="p-3">Service (Display & Original)</th>
+                <th className="p-3">Source Provider</th>
+                <th className="p-3 text-right">Cost / 1K</th>
+                <th className="p-3 text-right">Retail / 1K</th>
+                <th className="p-3">Status</th>
+                <th className="p-3 text-right">Actions</th>
               </tr>
-            ))}
-            {filteredServices.length === 0 && (
-              <tr>
-                <td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-400">
-                  No services match the current filter. Connect a provider or create a service above.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+              {pagedServices.map((s) => {
+                const sid = Number(s.id);
+                const checked = selectedServiceIds.has(sid);
+                const origName = String(s.original_service_name || s.name);
+                const customName = String(s.custom_service_name || '');
+                const isRenamed = Boolean(customName && customName !== origName);
+                const providerInactive = Boolean(s.provider_id) && String(s.provider_status || '') !== 'active';
+                const mappingUnavailable = Number(s.is_available ?? 1) === 0;
+                return (
+                  <tr key={sid} className={`hover:bg-slate-50 dark:hover:bg-slate-800/30 ${checked ? 'bg-indigo-500/10' : ''}`}>
+                    <td className="p-3">
+                      <button type="button" onClick={() => toggleRowSelection(sid)} className="text-cyan-600 dark:text-cyan-400">
+                        {checked ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 text-slate-400" />}
+                      </button>
+                    </td>
+                    <td className="p-3 font-mono tabular-nums text-slate-500 dark:text-slate-400">#{sid}</td>
+                    <td className="p-3">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{String(s.name)}</div>
+                      {isRenamed && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-300 font-mono truncate max-w-[320px]" title={origName}>
+                          Original: {origName}
+                        </div>
+                      )}
+                      <div className="text-slate-600 dark:text-slate-400">
+                        {String(s.category_name)} • {String(s.package_type)} • Min/Max:{' '}
+                        <span className="tabular-nums">{Number(s.min_qty).toLocaleString()}–{Number(s.max_qty).toLocaleString()}</span>
+                      </div>
+                    </td>
+                    <td className="p-3">
+                      {s.provider_name ? (
+                        <div>
+                          <span className="text-cyan-700 dark:text-cyan-300 font-medium">{String(s.provider_name)}</span>
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            Remote #{String(s.provider_service_id || '-')} •{' '}
+                            {Number(s.custom_price_locked) === 1
+                              ? 'Price Locked'
+                              : Number(s.sync_price) === 1
+                              ? s.margin_type === 'fixed'
+                                ? `Fixed +$${Number(s.fixed_margin || 0).toFixed(2)}`
+                                : `Auto (+${Number(s.markup_pct || 0)}%)`
+                              : 'Manual price'}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-500">Manual</span>
+                      )}
+                    </td>
+                    <td className="p-3 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      ${Number(s.provider_rate || 0).toFixed(4)}
+                    </td>
+                    <td className="p-3 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
+                      ${Number(s.rate_per_1000).toFixed(4)}
+                    </td>
+                    <td className="p-3 space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => void toggleService(sid, Boolean(s.is_active))}
+                        className={`rounded-md px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                          s.is_active ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {s.is_active ? 'Active' : 'Disabled'}
+                      </button>
+                      {(providerInactive || mappingUnavailable) && (
+                        <div className="text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                          {providerInactive ? 'Provider Offline' : 'Unavailable Upstream'}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3 text-right">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNameEditor({
+                              id: sid,
+                              currentName: String(s.name),
+                              originalName: origName,
+                              customName: customName || String(s.name),
+                              providerName: String(s.provider_name || 'Manual'),
+                              providerServiceId: String(s.provider_service_id || '-'),
+                            })
+                          }
+                          title="Edit Service Name"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <Tag className="h-3 w-3 text-cyan-600 dark:text-cyan-400" /> Edit Name
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void togglePriceLock(sid, Number(s.custom_price_locked) === 1)}
+                          title={Number(s.custom_price_locked) === 1 ? 'Unlock Selling Price' : 'Lock Selling Price'}
+                          className={`${
+                            Number(s.custom_price_locked) === 1 ? 'text-amber-600 dark:text-amber-300' : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-300'
+                          }`}
+                        >
+                          {Number(s.custom_price_locked) === 1 ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditSvc({
+                              id: sid,
+                              name: String(s.name),
+                              rate_per_1000: String(s.rate_per_1000),
+                              margin_type: s.margin_type === 'fixed' ? 'fixed' : 'percentage',
+                              markup_pct: String(s.markup_pct ?? 25),
+                              fixed_margin: String(s.fixed_margin ?? 0),
+                              custom_price_locked: Number(s.custom_price_locked) === 1,
+                              sync_price: Number(s.sync_price ?? 1) === 1,
+                            })
+                          }
+                          title="Edit Service Pricing"
+                          className="text-slate-500 dark:text-slate-400 hover:text-cyan-600 dark:hover:text-cyan-300"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                        <button type="button" onClick={() => void deleteService(sid)} className="text-rose-600 dark:text-rose-400 hover:text-rose-500 dark:hover:text-rose-300">
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {filteredServices.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="p-6 text-center text-slate-500 dark:text-slate-400">
+                    No services match the current filter. Connect a provider or create a service above.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+          {totalSvcPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-slate-800 px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+              <span className="tabular-nums">
+                Showing {((svcPage - 1) * svcPageSize + 1).toLocaleString()}–{Math.min(svcPage * svcPageSize, filteredServices.length).toLocaleString()} of {filteredServices.length.toLocaleString()} services
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={svcPage <= 1}
+                  onClick={() => setSvcPage((p) => Math.max(1, p - 1))}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <span className="font-mono tabular-nums">Page {svcPage} / {totalSvcPages}</span>
+                <button
+                  type="button"
+                  disabled={svcPage >= totalSvcPages}
+                  onClick={() => setSvcPage((p) => Math.min(totalSvcPages, p + 1))}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -917,6 +1698,65 @@ export function AdminProvidersTab() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
 
+  // Live catalog & provider API diagnostic runner state
+  const [diagReport, setDiagReport] = useState<{
+    checked_at: string;
+    db_dialect: string;
+    catalog_query_ms: number;
+    panel_currency: string;
+    summary: {
+      total_categories: number;
+      active_categories: number;
+      secret_categories: number;
+      total_services: number;
+      active_services: number;
+      inactive_services: number;
+      custom_named_services: number;
+      visible_in_new_order: number;
+      hidden_total: number;
+      hidden_breakdown: {
+        service_inactive: number;
+        category_inactive: number;
+        category_secret: number;
+        provider_missing: number;
+        provider_inactive: number;
+        mapping_unavailable: number;
+      };
+      repairable: {
+        missing_mappings_count: number;
+        undetected_format_count: number;
+        currency_mismatch_count: number;
+      };
+    };
+    providers: Array<{
+      id: number;
+      name: string;
+      status: string;
+      detected_format: string;
+      balance: number;
+      currency: string;
+      panel_currency: string;
+      currency_mismatch: boolean;
+      imported_count: number;
+      active_imported_count: number;
+      missing_mappings_count: number;
+      last_sync_error: string;
+      live_probe: null | {
+        checked: boolean;
+        reachable: boolean;
+        latency_ms: number;
+        adapter: string;
+        balance: number | null;
+        currency: string | null;
+        remote_services_count: number | null;
+        unimported_count: number | null;
+        error: string;
+      };
+    }>;
+  } | null>(null);
+  const [runningDiag, setRunningDiag] = useState(false);
+  const [runningAutoFix, setRunningAutoFix] = useState(false);
+
   // Remote catalog import browser state
   const [browseProvider, setBrowseProvider] = useState<{ id: number; name: string } | null>(null);
   const [remoteServices, setRemoteServices] = useState<RemoteServiceItem[]>([]);
@@ -932,6 +1772,52 @@ export function AdminProvidersTab() {
   const [syncPrice, setSyncPrice] = useState(true);
   const [updateExisting, setUpdateExisting] = useState(false);
   const [importing, setImporting] = useState(false);
+
+  async function runDiagnostics(deep = false) {
+    setRunningDiag(true);
+    try {
+      const report = await apiFetch<NonNullable<typeof diagReport>>(
+        `/api/admin/diagnostics/catalog?live=1&deep=${deep ? '1' : '0'}`
+      );
+      setDiagReport(report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to run diagnostics.');
+    } finally {
+      setRunningDiag(false);
+    }
+  }
+
+  async function runAutoFix() {
+    setRunningAutoFix(true);
+    setMsg('');
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        fixed_adapters: number;
+        created_mappings: number;
+        synced_providers: number;
+        services_updated: number;
+        services_imported: number;
+        errors: string[];
+      }>('/api/admin/diagnostics/auto-fix', {
+        method: 'POST',
+        body: JSON.stringify({ fix_mappings: true, detect_adapters: true, sync_stale: true }),
+      });
+      invalidateCatalogCache();
+      setMsg(
+        `Auto-fix finished: ${res.fixed_adapters} adapter(s) detected, ${res.created_mappings} missing mapping(s) repaired, ${res.synced_providers} provider(s) synced (${res.services_updated} updated, ${res.services_imported} imported).`
+      );
+      if (res.errors.length > 0) {
+        setError(res.errors.slice(0, 3).join(' | '));
+      }
+      await Promise.all([load(), runDiagnostics(false)]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-fix failed.');
+    } finally {
+      setRunningAutoFix(false);
+    }
+  }
 
   async function load() {
     try {
@@ -950,6 +1836,7 @@ export function AdminProvidersTab() {
 
   useEffect(() => {
     void load();
+    void runDiagnostics(false);
   }, []);
 
   async function addProvider(e: React.FormEvent) {
@@ -1025,6 +1912,7 @@ export function AdminProvidersTab() {
         }),
       });
       setEditing(null);
+      invalidateCatalogCache();
       setMsg('Provider settings and auto-sync schedule updated.');
       await load();
     } catch (err) {
@@ -1046,6 +1934,7 @@ export function AdminProvidersTab() {
         orders_updated: number;
         errors: string[];
       }>('/api/admin/providers/sync-all', { method: 'POST' });
+      invalidateCatalogCache();
       setMsg(
         `Refreshed ${res.synced_providers}/${res.checked_providers} providers: ${res.services_updated} services updated, ${res.services_imported} new imported, ${res.services_disabled} missing disabled, ${res.orders_updated} orders updated.`
       );
@@ -1114,6 +2003,7 @@ export function AdminProvidersTab() {
         missing_remote: number;
         orders_updated: number;
       }>(`/api/admin/providers/${id}/sync-services`, { method: 'POST', body: JSON.stringify({}) });
+      invalidateCatalogCache();
       setMsg(
         `${name}: Synced ${res.updated}/${res.total} linked services (${res.imported} imported, ${res.disabled} missing disabled, ${res.orders_updated} orders updated).`
       );
@@ -1216,6 +2106,7 @@ export function AdminProvidersTab() {
           services: chosen,
         }),
       });
+      invalidateCatalogCache();
       setMsg(
         `Import complete: ${res.imported} added, ${res.updated} updated, ${res.skipped} skipped (${res.categories_created} new categories created).`
       );
@@ -1460,6 +2351,211 @@ export function AdminProvidersTab() {
         </form>
       )}
 
+      {/* Live New Order Catalog & Provider API Diagnostics */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-4 text-xs shadow-sm dark:shadow-none">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+              <h2 className="font-semibold text-sm text-slate-900 dark:text-white">
+                New Order Catalog &amp; Provider API Diagnostics
+              </h2>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Live database query speed, New Order service visibility, adapter detection, and provider API latency.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={runningDiag}
+              onClick={() => void runDiagnostics(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 px-3 py-2 font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${runningDiag ? 'animate-spin' : ''}`} />
+              {runningDiag ? 'Probing Providers...' : 'Run Full Diagnostics'}
+            </button>
+            <button
+              type="button"
+              disabled={runningAutoFix}
+              onClick={() => void runAutoFix()}
+              className="inline-flex items-center gap-1.5 rounded-xl brand-btn px-3.5 py-2 font-semibold text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Wrench className={`h-3.5 w-3.5 ${runningAutoFix ? 'animate-spin' : ''}`} />
+              {runningAutoFix ? 'Repairing...' : 'Auto-Fix Catalog & Mappings'}
+            </button>
+          </div>
+        </div>
+
+        {diagReport && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Visible in New Order</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-300 mt-0.5">
+                  {diagReport.summary.visible_in_new_order.toLocaleString()} / {diagReport.summary.total_services.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums">
+                  {diagReport.summary.active_categories.toLocaleString()} active categories
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Catalog Query Latency</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-cyan-700 dark:text-cyan-300 mt-0.5">
+                  {diagReport.catalog_query_ms} ms
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Single-join indexed · {diagReport.db_dialect}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Hidden / Unavailable</div>
+                <div className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${diagReport.summary.hidden_total > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-900 dark:text-white'}`}>
+                  {diagReport.summary.hidden_total.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums">
+                  {diagReport.summary.repairable.missing_mappings_count} missing mappings
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Custom Renamed</div>
+                <div className="text-lg font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                  {diagReport.summary.custom_named_services.toLocaleString()}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums">
+                  Panel currency: {diagReport.panel_currency}
+                </div>
+              </div>
+            </div>
+
+            {diagReport.providers.length > 0 && (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60">
+                {diagReport.providers.map((dp) => (
+                  <div key={`probe-${dp.id}`} className="p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-white">{dp.name}</span>
+                        {dp.live_probe ? (
+                          dp.live_probe.reachable ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> API Reachable ({dp.live_probe.latency_ms} ms)
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                              <AlertTriangle className="h-3.5 w-3.5" /> {dp.live_probe.error || 'Unreachable'}
+                            </span>
+                          )
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                        Adapter: <span className="font-mono text-slate-800 dark:text-slate-200">{dp.live_probe?.adapter || dp.detected_format || 'auto (pending)'}</span>
+                        {' · '}Imported: <span className="font-mono">{dp.active_imported_count.toLocaleString()}/{dp.imported_count.toLocaleString()}</span>
+                        {dp.live_probe?.remote_services_count !== null && dp.live_probe?.remote_services_count !== undefined && (
+                          <>
+                            {' · '}Remote: <span className="font-mono">{dp.live_probe.remote_services_count.toLocaleString()}</span>
+                            {dp.live_probe.unimported_count ? ` (${dp.live_probe.unimported_count.toLocaleString()} unimported)` : ''}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    {dp.currency_mismatch && (
+                      <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                        Provider currency ({dp.currency}) differs from panel default ({dp.panel_currency}) — verify markup/rate conversion.
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Provider Connection Diagnostics */}
+      {providers.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+              <h2 className="font-semibold text-sm text-slate-900 dark:text-white">Provider Connection Diagnostics</h2>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Live API health, sync counts, and failure telemetry (credentials masked)
+            </span>
+          </div>
+          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {providers.map((p) => {
+              const id = Number(p.id);
+              const name = String(p.name);
+              const busy = busyId === id;
+              const connStatus = String(p.connection_status || 'untested');
+              const lastSuccess = String(p.last_service_sync_at || p.last_sync_at || 'Never');
+              const fetchedCount = Number(p.fetched_count ?? p.last_fetched_count ?? 0);
+              const importedCount = Number(p.imported_count ?? p.service_count ?? 0);
+              const unavailableCount = Number(p.unavailable_count ?? p.unavailable_service_count ?? 0);
+              const lastErr = String(p.last_sync_error || '');
+              const lastErrAt = String(p.last_sync_error_at || '');
+              return (
+                <div
+                  key={`diag-${id}`}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900 dark:text-white truncate">{name}</div>
+                    <StatusBadge status={connStatus} />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 text-center">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Fetched</div>
+                      <div className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">{fetchedCount}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Imported</div>
+                      <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">{importedCount}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Unavailable</div>
+                      <div className={`font-mono font-semibold tabular-nums ${unavailableCount > 0 ? 'text-amber-600 dark:text-amber-300' : 'text-slate-600 dark:text-slate-400'}`}>
+                        {unavailableCount}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Last Successful Sync: <span className="font-mono text-slate-800 dark:text-slate-200">{lastSuccess}</span>
+                  </div>
+                  {lastErr && (
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] text-rose-700 dark:text-rose-300 space-y-0.5">
+                      <div className="flex items-center gap-1 font-semibold">
+                        <AlertTriangle className="h-3 w-3 shrink-0" /> Last API Error {lastErrAt ? `(${lastErrAt})` : ''}
+                      </div>
+                      <div className="break-words">{lastErr}</div>
+                    </div>
+                  )}
+                  <div className="flex gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void testProvider(id)}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} /> Test Connection
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void syncProviderServices(id, name)}
+                      className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1.5 font-semibold text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
+                    >
+                      <Download className="h-3 w-3" /> Sync Services
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
@@ -1516,7 +2612,7 @@ export function AdminProvidersTab() {
                     {Number(p.active_service_count ?? p.service_count ?? 0)} / {Number(p.service_count || 0)}
                   </td>
                   <td className="p-3">
-                    <StatusBadge status={String(p.status || 'active')} />
+                    <StatusBadge status={String(p.connection_status || p.status || 'active')} />
                   </td>
                   <td className="p-3">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1526,7 +2622,7 @@ export function AdminProvidersTab() {
                         onClick={() => void testProvider(id)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
-                        <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} /> Balance
+                        <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} /> Test Connection
                       </button>
                       <button
                         type="button"
@@ -1542,7 +2638,7 @@ export function AdminProvidersTab() {
                         onClick={() => void syncProviderServices(id, name)}
                         className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 px-2 py-1 hover:bg-cyan-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
-                        Sync Now
+                        Sync Services
                       </button>
                       <button
                         type="button"

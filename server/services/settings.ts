@@ -34,7 +34,7 @@ export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfi
     primary_color: s.primary_color || '#6366f1',
     accent_color: s.accent_color || '#06b6d4',
     theme_mode: s.theme_mode === 'light' ? 'light' : 'dark',
-    default_currency: s.default_currency || 'USD',
+    default_currency: s.default_currency || 'INR',
     contact_email: s.contact_email || '',
     support_phone: s.support_phone || '',
     whatsapp_url: s.whatsapp_url || '',
@@ -56,6 +56,8 @@ export async function getPublicSiteConfig(db: DbClient): Promise<PublicSiteConfi
     supabase_auth_enabled: supabaseAuthEnabled,
     supabase_url: supabaseAuthEnabled ? config.supabaseUrl : '',
     supabase_publishable_key: supabaseAuthEnabled ? config.supabasePublishableKey : '',
+    exchange_rate_provider: (s.exchange_rate_provider as PublicSiteConfig['exchange_rate_provider']) || 'open_er_api',
+    fx_last_synced_at: s.fx_last_synced_at || null,
   };
 }
 

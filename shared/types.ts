@@ -60,15 +60,28 @@ export interface PublicSiteConfig {
   supabase_auth_enabled?: boolean;
   supabase_url?: string;
   supabase_publishable_key?: string;
+  exchange_rate_provider?: 'open_er_api' | 'exchangerate_api_pro' | 'manual';
+  fx_last_synced_at?: string | null;
 }
 
 export interface CurrencyItem {
   id: number;
   code: string;
+  name?: string;
   symbol: string;
+  decimal_places?: number;
+  symbol_position?: 'prefix' | 'suffix';
   rate_to_usd: number;
+  rate_mode?: 'auto' | 'manual';
+  auto_rate?: number;
+  manual_rate?: number;
+  margin_pct?: number;
+  min_deposit?: number;
+  max_deposit?: number;
+  deposit_enabled?: number;
   is_default: number;
   is_active: number;
+  rate_updated_at?: string | null;
 }
 
 export interface SafeUser {

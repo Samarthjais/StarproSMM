@@ -3,7 +3,6 @@ import rateLimit from 'express-rate-limit';
 import { getClientIp } from '../middleware/auth.js';
 import {
   checkOrderRefillStatus,
-  getEffectiveServiceRate,
   OrderValidationError,
   placeOrder,
   submitOrderTaskRequest,
@@ -161,31 +160,38 @@ async function handleApiV2(req: Request, res: Response): Promise<void> {
 
   if (action === 'services') {
     const rows = await req.db.query<Record<string, unknown>>(
-      `SELECT s.id, s.name, s.description, s.package_type, s.rate_per_1000, s.min_qty, s.max_qty,
-              s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled, c.name as category_name
+      `SELECT s.id, s.name, s.description, s.package_type, s.rate_per_1000,
+              COALESCE(ucr.custom_rate, s.rate_per_1000) as effective_rate_per_1000,
+              s.min_qty, s.max_qty, s.dripfeed_enabled, s.refill_enabled, s.cancel_enabled,
+              c.name as category_name
        FROM services s
        JOIN categories c ON c.id = s.category_id
-       WHERE s.is_active = 1 AND c.is_active = 1 AND c.is_secret = 0
-       ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC`
+       LEFT JOIN providers p ON p.id = s.provider_id
+       LEFT JOIN provider_service_mappings psm
+         ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+       LEFT JOIN user_custom_rates ucr
+         ON ucr.service_id = s.id AND ucr.user_id = ?
+       WHERE s.is_active = 1
+         AND c.is_active = 1
+         AND c.is_secret = 0
+         AND (s.provider_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active' AND COALESCE(psm.is_available, 1) = 1))
+       ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC`,
+      [auth.userId]
     );
 
-    const payload = await Promise.all(
-      rows.map(async (s) => ({
-        service: Number(s.id),
-        name: String(s.name),
-        type: formatPackageType(String(s.package_type)),
-        category: String(s.category_name),
-        rate: (
-          await getEffectiveServiceRate(req.db, auth.userId, Number(s.id), Number(s.rate_per_1000))
-        ).toFixed(4),
-        min: String(s.min_qty),
-        max: String(s.max_qty),
-        description: String(s.description || ''),
-        dripfeed: Boolean(s.dripfeed_enabled),
-        refill: Boolean(s.refill_enabled),
-        cancel: Boolean(s.cancel_enabled),
-      }))
-    );
+    const payload = rows.map((s) => ({
+      service: Number(s.id),
+      name: String(s.name),
+      type: formatPackageType(String(s.package_type)),
+      category: String(s.category_name),
+      rate: Number(s.effective_rate_per_1000 ?? s.rate_per_1000).toFixed(4),
+      min: String(s.min_qty),
+      max: String(s.max_qty),
+      description: String(s.description || ''),
+      dripfeed: Boolean(s.dripfeed_enabled),
+      refill: Boolean(s.refill_enabled),
+      cancel: Boolean(s.cancel_enabled),
+    }));
     await sendJson(200, payload);
     return;
   }

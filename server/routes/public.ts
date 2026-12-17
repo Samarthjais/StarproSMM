@@ -10,7 +10,12 @@ publicRouter.get('/bootstrap', async (req, res) => {
   const [site, currencies, modules, news, adminInstall] = await Promise.all([
     getPublicSiteConfig(req.db),
     req.db.query(
-      'SELECT id, code, symbol, rate_to_usd, is_default, is_active FROM currencies WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
+      `SELECT id, code, name, symbol, decimal_places, symbol_position,
+              rate_to_usd, rate_mode, auto_rate, manual_rate, margin_pct,
+              min_deposit, max_deposit, deposit_enabled, is_default, is_active, rate_updated_at
+       FROM currencies
+       WHERE is_active = 1
+       ORDER BY is_default DESC, id ASC`
     ),
     req.db.query('SELECT key, name, description, enabled FROM modules'),
     req.db.query(
@@ -23,12 +28,9 @@ publicRouter.get('/bootstrap', async (req, res) => {
 });
 
 publicRouter.get('/services', async (req, res) => {
+  const startedAt = Date.now();
   const search = String(req.query.q || '').trim().toLowerCase();
   const categoryId = Number(req.query.category_id || 0);
-
-  const categories = await req.db.query(
-    'SELECT id, name, icon, sort_order FROM categories WHERE is_active = 1 AND is_secret = 0 ORDER BY sort_order ASC, id ASC'
-  );
 
   let sql = `
     SELECT s.id, s.category_id, s.name, s.description, s.package_type,
@@ -37,7 +39,13 @@ publicRouter.get('/services', async (req, res) => {
            c.name as category_name
     FROM services s
     JOIN categories c ON c.id = s.category_id
-    WHERE s.is_active = 1 AND c.is_active = 1 AND c.is_secret = 0
+    LEFT JOIN providers p ON p.id = s.provider_id
+    LEFT JOIN provider_service_mappings psm
+      ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+    WHERE s.is_active = 1
+      AND c.is_active = 1
+      AND c.is_secret = 0
+      AND (s.provider_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active' AND COALESCE(psm.is_available, 1) = 1))
   `;
   const params: (string | number)[] = [];
   if (categoryId > 0) {
@@ -56,8 +64,17 @@ publicRouter.get('/services', async (req, res) => {
   }
   sql += ' ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC';
 
-  const services = await req.db.query(sql, params);
-  res.json({ categories, services });
+  const [categories, services] = await Promise.all([
+    req.db.query(
+      'SELECT id, name, icon, sort_order FROM categories WHERE is_active = 1 AND is_secret = 0 ORDER BY sort_order ASC, id ASC'
+    ),
+    req.db.query(sql, params),
+  ]);
+  res.json({
+    categories,
+    services,
+    meta: { query_ms: Date.now() - startedAt, total_active: services.length },
+  });
 });
 
 publicRouter.get('/pages/:slug', async (req, res) => {

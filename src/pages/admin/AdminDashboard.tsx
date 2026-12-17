@@ -27,6 +27,8 @@ import {
   ChevronUp,
   Sun,
   Moon,
+  Tag,
+  Coins,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useApp } from '@/context/AppContext';
@@ -37,9 +39,11 @@ import {
   AdminServicesTab,
   AdminUsersTab,
 } from './AdminUsersAndOrders';
+import { AdminServiceNamesTab } from './AdminServiceNamesTab';
 import {
   AdminAppearanceTab,
   AdminChildPanelsTab,
+  AdminCurrenciesTab,
   AdminLogsTab,
   AdminPaymentsTab,
   AdminSettingsTab,
@@ -50,12 +54,14 @@ type AdminTab =
   | 'overview'
   | 'users'
   | 'services'
+  | 'service-names'
   | 'providers'
   | 'orders'
   | 'payments'
   | 'tickets'
   | 'child-panels'
   | 'appearance'
+  | 'currencies'
   | 'settings'
   | 'logs';
 
@@ -85,6 +91,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Catalog & Supply',
     items: [
       { id: 'services', path: '/admin/services', label: 'Services', icon: Package, perm: 'services' },
+      { id: 'service-names', path: '/admin/service-names', label: 'Service Names', icon: Tag, perm: 'services' },
       { id: 'providers', path: '/admin/providers', label: 'Providers', icon: Server, perm: 'providers' },
     ],
   },
@@ -100,6 +107,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Platform',
     items: [
       { id: 'appearance', path: '/admin/appearance', label: 'Appearance & CMS', icon: Palette, perm: 'appearance' },
+      { id: 'currencies', path: '/admin/currencies', label: 'Currency Settings', icon: Coins, perm: 'settings' },
       { id: 'settings', path: '/admin/settings', label: 'Settings & Modules', icon: Settings, perm: 'settings' },
       { id: 'logs', path: '/admin/logs', label: 'Logs & Backups', icon: ShieldAlert, perm: 'logs' },
     ],
@@ -861,12 +869,14 @@ export function AdminDashboard() {
 
           {canViewActiveTab && tab === 'users' && <AdminUsersTab />}
           {canViewActiveTab && tab === 'services' && <AdminServicesTab />}
+          {canViewActiveTab && tab === 'service-names' && <AdminServiceNamesTab />}
           {canViewActiveTab && tab === 'providers' && <AdminProvidersTab />}
           {canViewActiveTab && tab === 'orders' && <AdminOrdersTab />}
           {canViewActiveTab && tab === 'payments' && <AdminPaymentsTab />}
           {canViewActiveTab && tab === 'tickets' && <AdminTicketsTab />}
           {canViewActiveTab && tab === 'child-panels' && <AdminChildPanelsTab />}
           {canViewActiveTab && tab === 'appearance' && <AdminAppearanceTab />}
+          {canViewActiveTab && tab === 'currencies' && <AdminCurrenciesTab />}
           {canViewActiveTab && tab === 'settings' && <AdminSettingsTab />}
           {canViewActiveTab && tab === 'logs' && <AdminLogsTab />}
         </main>

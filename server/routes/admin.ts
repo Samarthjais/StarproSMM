@@ -57,9 +57,17 @@ import {
 import {
   creditPendingPayment,
   mergeGatewayConfig,
+  parseSupportedCurrencies,
+  reverseCompletedPayment,
   sanitizeMethodForAdmin,
   type PaymentMethodRow,
 } from '../services/paymentGatewayService.js';
+import {
+  CURRENCY_PRESETS,
+  computeEffectiveRate,
+  syncLiveExchangeRates,
+  type DbCurrencyRow,
+} from '../services/currencyService.js';
 import { recordWalletTransaction } from '../services/walletLedger.js';
 
 const ALLOWED_STAFF_PERMISSION_SET = new Set<string>(ADMIN_PERMISSIONS);
@@ -287,11 +295,14 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
         ? sanitizeStaffPermissions(d.permissions)
         : {};
 
+  const siteSettings = await getSettingsMap(req.db);
+  const defaultCur = (siteSettings.default_currency || 'INR').toUpperCase();
+
   const ins = await req.db.execute(
     `INSERT INTO users (
       username, email, password_hash, first_name, last_name, phone, role, permissions_json,
       status, balance, api_key, currency_code, referral_code, email_verified, supabase_uid
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 'USD', ?, 1, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?)`,
     [
       d.username,
       d.email,
@@ -303,6 +314,7 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
       JSON.stringify(normalizedPermissions),
       d.balance,
       `hashed:${generateApiKey()}`,
+      defaultCur,
       referralCode,
       null,
     ]
@@ -686,13 +698,84 @@ adminRouter.delete('/categories/:id', requirePermission('services'), async (req,
 
 adminRouter.get('/services', requirePermission('services'), async (req, res) => {
   const services = await req.db.query(
-    `SELECT s.*, c.name as category_name, p.name as provider_name
+    `SELECT s.*,
+            COALESCE(NULLIF(s.original_service_name, ''), s.name) as original_service_name,
+            COALESCE(s.custom_service_name, '') as custom_service_name,
+            c.name as category_name,
+            p.name as provider_name,
+            p.status as provider_status,
+            COALESCE(psm.is_available, 1) as is_available
      FROM services s
      JOIN categories c ON c.id = s.category_id
      LEFT JOIN providers p ON p.id = s.provider_id
+     LEFT JOIN provider_service_mappings psm
+       ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
      ORDER BY c.sort_order ASC, s.sort_order ASC, s.id ASC`
   );
   res.json({ services });
+});
+
+adminRouter.get('/services/same-name-groups', requirePermission('services'), async (req, res) => {
+  const rows = await req.db.query<{
+    id: number;
+    category_id: number;
+    provider_id: number | null;
+    provider_service_id: string | null;
+    name: string;
+    original_service_name: string;
+    custom_service_name: string;
+    rate_per_1000: number;
+    provider_rate: number;
+    is_active: number;
+    category_name: string;
+    provider_name: string | null;
+  }>(
+    `SELECT s.id, s.category_id, s.provider_id, s.provider_service_id, s.name,
+            COALESCE(NULLIF(s.original_service_name, ''), s.name) as original_service_name,
+            COALESCE(s.custom_service_name, '') as custom_service_name,
+            s.rate_per_1000, s.provider_rate, s.is_active,
+            c.name as category_name, p.name as provider_name
+     FROM services s
+     JOIN categories c ON c.id = s.category_id
+     LEFT JOIN providers p ON p.id = s.provider_id
+     ORDER BY LOWER(TRIM(COALESCE(NULLIF(s.original_service_name, ''), s.name))) ASC, s.id ASC`
+  );
+
+  const grouped = new Map<
+    string,
+    {
+      normalized_name: string;
+      original_service_name: string;
+      services: typeof rows;
+    }
+  >();
+
+  for (const row of rows) {
+    const orig = String(row.original_service_name || row.name || '').trim();
+    const norm = orig.toLowerCase();
+    if (!norm) continue;
+    const bucket = grouped.get(norm);
+    if (bucket) {
+      bucket.services.push(row);
+    } else {
+      grouped.set(norm, {
+        normalized_name: norm,
+        original_service_name: orig,
+        services: [row],
+      });
+    }
+  }
+
+  const groups = Array.from(grouped.values())
+    .filter((g) => g.services.length > 1)
+    .map((g) => ({
+      normalized_name: g.normalized_name,
+      original_service_name: g.original_service_name,
+      count: g.services.length,
+      services: g.services,
+    }));
+
+  res.json({ groups });
 });
 
 const serviceSchema = z.object({
@@ -745,15 +828,16 @@ adminRouter.post('/services', requirePermission('services'), async (req, res) =>
   }
   const ins = await req.db.execute(
     `INSERT INTO services (
-      category_id, provider_id, provider_service_id, name, description, package_type,
-      rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-      cancel_enabled, speed_badge, is_featured, sort_order, is_active,
-      sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      category_id, provider_id, provider_service_id, name, original_service_name, custom_service_name,
+      description, package_type, rate_per_1000, provider_rate, min_qty, max_qty,
+      dripfeed_enabled, refill_enabled, cancel_enabled, speed_badge, is_featured,
+      sort_order, is_active, sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
+    ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       d.category_id,
       d.provider_id ?? null,
       d.provider_service_id ?? null,
+      d.name,
       d.name,
       d.description,
       d.package_type,
@@ -907,6 +991,200 @@ adminRouter.put('/services/:id', requirePermission('services'), async (req, res)
   res.json({ ok: true });
 });
 
+const singleRenameSchema = z.object({
+  custom_service_name: z.string().trim().max(200).optional().default(''),
+  restore_original: z.boolean().optional().default(false),
+});
+
+adminRouter.put('/services/:id/name', requirePermission('services'), async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid service ID.' });
+    return;
+  }
+  const parsed = singleRenameSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid service name payload.' });
+    return;
+  }
+  const svc = await req.db.queryOne<{
+    id: number;
+    name: string;
+    original_service_name: string;
+    custom_service_name: string;
+  }>('SELECT id, name, original_service_name, custom_service_name FROM services WHERE id = ?', [id]);
+  if (!svc) {
+    res.status(404).json({ error: 'Service not found.' });
+    return;
+  }
+
+  const baseOriginal = (svc.original_service_name || svc.name).trim();
+  const restore = parsed.data.restore_original;
+  const trimmedCustom = parsed.data.custom_service_name.trim();
+
+  if (!restore && trimmedCustom.length < 2) {
+    res.status(400).json({ error: 'Custom service name must be at least 2 characters (or select Restore Original).' });
+    return;
+  }
+
+  const nextCustom = restore || trimmedCustom === baseOriginal ? '' : trimmedCustom;
+  const nextDisplay = nextCustom || baseOriginal;
+
+  await req.db.transaction(async (tx) => {
+    await tx.execute(
+      `UPDATE services
+       SET name = ?,
+           original_service_name = ?,
+           custom_service_name = ?
+       WHERE id = ?`,
+      [nextDisplay, baseOriginal, nextCustom, id]
+    );
+    await logActivity(
+      tx,
+      req.user!.id,
+      'service_name_updated',
+      restore
+        ? `Restored service #${id} display name to "${baseOriginal}"`
+        : `Renamed service #${id} from "${svc.name}" to "${nextDisplay}" (original: "${baseOriginal}")`,
+      getClientIp(req)
+    );
+  });
+
+  res.json({
+    ok: true,
+    id,
+    name: nextDisplay,
+    original_service_name: baseOriginal,
+    custom_service_name: nextCustom,
+  });
+});
+
+const bulkRenameSchema = z.object({
+  service_ids: z.array(z.coerce.number().int().positive()).min(1).max(2000),
+  mode: z.enum(['set_common', 'find_replace', 'prefix_suffix', 'restore_original']),
+  common_name: z.string().max(200).optional().default(''),
+  find_text: z.string().max(200).optional().default(''),
+  replace_text: z.string().max(200).optional().default(''),
+  case_sensitive: z.boolean().optional().default(false),
+  prefix: z.string().max(100).optional().default(''),
+  suffix: z.string().max(100).optional().default(''),
+});
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+adminRouter.post('/services/bulk-rename', requirePermission('services'), async (req, res) => {
+  const parsed = bulkRenameSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bulk rename request.' });
+    return;
+  }
+
+  const d = parsed.data;
+  const uniqueIds = Array.from(new Set(d.service_ids));
+  if (d.mode === 'set_common' && d.common_name.trim().length < 2) {
+    res.status(400).json({ error: 'Common service name must be at least 2 characters.' });
+    return;
+  }
+  if (d.mode === 'find_replace' && !d.find_text) {
+    res.status(400).json({ error: 'Find text is required for find-and-replace.' });
+    return;
+  }
+  if (d.mode === 'prefix_suffix' && !d.prefix && !d.suffix) {
+    res.status(400).json({ error: 'Provide a prefix or suffix to add.' });
+    return;
+  }
+
+  try {
+    const result = await req.db.transaction(async (tx) => {
+      const placeholders = uniqueIds.map(() => '?').join(', ');
+      const rows = await tx.query<{
+        id: number;
+        name: string;
+        original_service_name: string;
+        custom_service_name: string;
+      }>(
+        `SELECT id, name, original_service_name, custom_service_name
+         FROM services
+         WHERE id IN (${placeholders})
+         ORDER BY id ASC`,
+        uniqueIds
+      );
+
+      if (rows.length === 0) {
+        throw new Error('No matching services found for bulk rename.');
+      }
+
+      const changes: Array<{
+        id: number;
+        original_service_name: string;
+        old_name: string;
+        new_name: string;
+      }> = [];
+
+      const findRegex =
+        d.mode === 'find_replace'
+          ? new RegExp(escapeRegExp(d.find_text), d.case_sensitive ? 'g' : 'gi')
+          : null;
+
+      for (const row of rows) {
+        const baseOriginal = (row.original_service_name || row.name).trim();
+        let nextDisplay = row.name;
+
+        if (d.mode === 'set_common') {
+          nextDisplay = d.common_name.trim();
+        } else if (d.mode === 'find_replace' && findRegex) {
+          nextDisplay = row.name.replace(findRegex, d.replace_text).replace(/\s+/g, ' ').trim();
+        } else if (d.mode === 'prefix_suffix') {
+          nextDisplay = `${d.prefix}${row.name}${d.suffix}`.trim();
+        } else if (d.mode === 'restore_original') {
+          nextDisplay = baseOriginal;
+        }
+
+        if (nextDisplay.length < 2 || nextDisplay.length > 200) {
+          throw new Error(
+            `Resulting name for service #${row.id} ("${nextDisplay}") must be between 2 and 200 characters.`
+          );
+        }
+
+        const nextCustom =
+          d.mode === 'restore_original' || nextDisplay === baseOriginal ? '' : nextDisplay;
+
+        await tx.execute(
+          `UPDATE services
+           SET name = ?,
+               original_service_name = ?,
+               custom_service_name = ?
+           WHERE id = ?`,
+          [nextDisplay, baseOriginal, nextCustom, row.id]
+        );
+
+        changes.push({
+          id: Number(row.id),
+          original_service_name: baseOriginal,
+          old_name: row.name,
+          new_name: nextDisplay,
+        });
+      }
+
+      await logActivity(
+        tx,
+        req.user!.id,
+        'services_bulk_renamed',
+        `Bulk renamed ${changes.length} services (mode: ${d.mode})`,
+        getClientIp(req)
+      );
+
+      return { updated_count: changes.length, changes };
+    });
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk rename failed.' });
+  }
+});
+
 adminRouter.delete('/services/:id', requirePermission('services'), async (req, res) => {
   const id = parsePositiveIntId(req.params.id);
   if (!id) {
@@ -932,16 +1210,67 @@ function parseApiVersion(raw: unknown, fallback: ProviderApiVersion = 'auto'): P
 }
 
 adminRouter.get('/providers', requirePermission('providers'), async (req, res) => {
-  const providers = await req.db.query(
+  const rows = await req.db.query<{
+    id: number;
+    name: string;
+    api_url: string;
+    api_version: string;
+    detected_format: string;
+    balance: number;
+    currency: string;
+    status: string;
+    last_sync_at: string | null;
+    created_at: string;
+    auto_sync_enabled: number;
+    sync_interval_minutes: number;
+    auto_disable_missing: number;
+    auto_import_new: number;
+    default_markup_pct: number;
+    last_service_sync_at: string | null;
+    last_order_sync_at: string | null;
+    last_sync_error: string;
+    last_sync_error_at: string | null;
+    last_fetched_count: number;
+    unavailable_service_count: number;
+    service_count: number | string;
+    active_service_count: number | string;
+    unavailable_mapped_count: number | string;
+  }>(
     `SELECT p.id, p.name, p.api_url, p.api_version, p.detected_format, p.balance, p.currency, p.status,
             p.last_sync_at, p.created_at, p.auto_sync_enabled, p.sync_interval_minutes,
             p.auto_disable_missing, p.auto_import_new, p.default_markup_pct,
-            p.last_service_sync_at, p.last_order_sync_at, p.last_sync_error,
+            p.last_service_sync_at, p.last_order_sync_at, p.last_sync_error, p.last_sync_error_at,
+            p.last_fetched_count, p.unavailable_service_count,
             (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id) as service_count,
-            (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id AND s.is_active = 1) as active_service_count
+            (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id AND s.is_active = 1) as active_service_count,
+            (SELECT COUNT(*) FROM provider_service_mappings m WHERE m.provider_id = p.id AND m.is_available = 0) as unavailable_mapped_count
      FROM providers p
      ORDER BY p.id DESC`
   );
+  const providers = rows.map((p) => {
+    const importedCount = Number(p.service_count || 0);
+    const unavailableCount = Math.max(
+      Number(p.unavailable_service_count || 0),
+      Number(p.unavailable_mapped_count || 0)
+    );
+    const fetchedCount = Number(p.last_fetched_count || importedCount || 0);
+    const hasError = Boolean(p.last_sync_error && p.last_sync_error.trim());
+    const connectionStatus =
+      p.status !== 'active'
+        ? 'inactive'
+        : hasError
+          ? 'error'
+          : p.last_service_sync_at || p.last_sync_at
+            ? 'connected'
+            : 'untested';
+    return {
+      ...p,
+      fetched_count: fetchedCount,
+      imported_count: importedCount,
+      unavailable_count: unavailableCount,
+      connection_status: connectionStatus,
+    };
+  });
   res.json({ providers });
 });
 
@@ -1206,7 +1535,12 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
     const detected = await detectProviderAdapter(p.api_url, apiKey, p.api_version || 'auto');
     const data = detected.balanceData;
     if (data.error) {
-      res.status(502).json({ error: String(data.error) });
+      const errStr = String(data.error);
+      await req.db.execute(
+        'UPDATE providers SET last_sync_error = ?, last_sync_error_at = ? WHERE id = ?',
+        [errStr.slice(0, 400), nowSqlStr(), p.id]
+      );
+      res.status(502).json({ error: errStr });
       return;
     }
     const nextBalance =
@@ -1214,15 +1548,16 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
         ? Number(data.balance)
         : undefined;
     const nextCurrency = String(data.currency || 'USD').slice(0, 12);
+    const now = nowSqlStr();
     if (nextBalance !== undefined) {
       await req.db.execute(
-        "UPDATE providers SET balance = ?, currency = ?, detected_format = ?, last_sync_at = ?, last_sync_error = '' WHERE id = ?",
-        [nextBalance, nextCurrency, detected.adapter, nowSqlStr(), p.id]
+        "UPDATE providers SET balance = ?, currency = ?, detected_format = ?, last_sync_at = ?, last_sync_error = '', last_sync_error_at = NULL WHERE id = ?",
+        [nextBalance, nextCurrency, detected.adapter, now, p.id]
       );
     } else {
       await req.db.execute(
-        "UPDATE providers SET detected_format = ?, last_sync_error = '' WHERE id = ?",
-        [detected.adapter, p.id]
+        "UPDATE providers SET detected_format = ?, last_sync_at = ?, last_sync_error = '', last_sync_error_at = NULL WHERE id = ?",
+        [detected.adapter, now, p.id]
       );
     }
     res.json({
@@ -1232,7 +1567,11 @@ adminRouter.post('/providers/:id/test', requirePermission('providers'), async (r
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Provider connection failed.';
-    await req.db.execute('UPDATE providers SET last_sync_error = ? WHERE id = ?', [msg.slice(0, 400), p.id]);
+    await req.db.execute('UPDATE providers SET last_sync_error = ?, last_sync_error_at = ? WHERE id = ?', [
+      msg.slice(0, 400),
+      nowSqlStr(),
+      p.id,
+    ]);
     res.status(502).json({ error: msg });
   }
 });
@@ -1389,19 +1728,21 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
     const existingSvcs = await tx.query<{
       id: number;
       provider_service_id: string;
+      custom_service_name: string;
       custom_price_locked: number;
       rate_per_1000: number;
     }>(
-      'SELECT id, provider_service_id, custom_price_locked, rate_per_1000 FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+      'SELECT id, provider_service_id, custom_service_name, custom_price_locked, rate_per_1000 FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
       [providerId]
     );
     const svcByRemoteId = new Map<
       string,
-      { id: number; custom_price_locked: boolean; rate_per_1000: number }
+      { id: number; custom_service_name: string; custom_price_locked: boolean; rate_per_1000: number }
     >();
     for (const s of existingSvcs) {
       svcByRemoteId.set(String(s.provider_service_id), {
         id: Number(s.id),
+        custom_service_name: String(s.custom_service_name || ''),
         custom_price_locked: Number(s.custom_price_locked) === 1,
         rate_per_1000: Number(s.rate_per_1000),
       });
@@ -1446,6 +1787,7 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
       const minQty = Math.max(1, Math.floor(item.min));
       const maxQty = Math.max(minQty, Math.floor(item.max));
       const pkgType = normalizeProviderPackageType(item.type);
+      const originalName = item.name.trim();
 
       const existingSvc = svcByRemoteId.get(remoteId);
       if (existingSvc) {
@@ -1456,16 +1798,20 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
         const effectiveRate = existingSvc.custom_price_locked
           ? existingSvc.rate_per_1000
           : retailRate;
+        const displayName = existingSvc.custom_service_name.trim()
+          ? existingSvc.custom_service_name.trim()
+          : originalName;
         await tx.execute(
           `UPDATE services SET
-             category_id = ?, name = ?, description = ?, package_type = ?,
+             category_id = ?, name = ?, original_service_name = ?, description = ?, package_type = ?,
              rate_per_1000 = ?, provider_rate = ?, min_qty = ?, max_qty = ?,
              dripfeed_enabled = ?, refill_enabled = ?, cancel_enabled = ?,
              sync_price = ?, markup_pct = ?, margin_type = ?, fixed_margin = ?, is_active = 1
            WHERE id = ?`,
           [
             categoryId,
-            item.name.trim(),
+            displayName,
+            originalName,
             item.description || '',
             pkgType,
             effectiveRate,
@@ -1499,16 +1845,17 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
       } else {
         const insSvc = await tx.execute(
           `INSERT INTO services (
-            category_id, provider_id, provider_service_id, name, description, package_type,
-            rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-            cancel_enabled, speed_badge, is_featured, sort_order, is_active,
-            sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, ?, ?, ?, ?, ?)`,
+            category_id, provider_id, provider_service_id, name, original_service_name, custom_service_name,
+            description, package_type, rate_per_1000, provider_rate, min_qty, max_qty,
+            dripfeed_enabled, refill_enabled, cancel_enabled, speed_badge, is_featured,
+            sort_order, is_active, sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
+          ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, ?, ?, ?, ?, ?)`,
           [
             categoryId,
             providerId,
             remoteId,
-            item.name.trim(),
+            originalName,
+            originalName,
             item.description || '',
             pkgType,
             retailRate,
@@ -1535,6 +1882,7 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
         );
         svcByRemoteId.set(remoteId, {
           id: newId,
+          custom_service_name: '',
           custom_price_locked,
           rate_per_1000: retailRate,
         });
@@ -1542,7 +1890,16 @@ adminRouter.post('/providers/:id/import-services', requirePermission('providers'
       }
     }
 
-    await tx.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [now, providerId]);
+    await tx.execute(
+      `UPDATE providers
+       SET last_sync_at = ?,
+           last_service_sync_at = ?,
+           last_fetched_count = ?,
+           last_sync_error = '',
+           last_sync_error_at = NULL
+       WHERE id = ?`,
+      [now, now, servicesToImport.length, providerId]
+    );
     await logActivity(
       tx,
       req.user!.id,
@@ -1599,6 +1956,417 @@ adminRouter.post('/providers/:id/sync-orders', requirePermission('providers'), a
   const summary = await syncProviderOrders(req.db, { providerId });
   await req.db.execute('UPDATE providers SET last_sync_at = ? WHERE id = ?', [nowSqlStr(), providerId]);
   res.json(summary);
+});
+
+adminRouter.get('/diagnostics/catalog', requirePermission('providers'), async (req, res) => {
+  const runLiveProbe = req.query.live !== '0';
+  const runDeepRemoteCount = req.query.deep === '1';
+
+  const catalogStarted = Date.now();
+  const [catStats, svcStats, visibleRow, hiddenRow, defaultCurrencyRow, missingMappingsRow, providerRows] =
+    await Promise.all([
+      req.db.queryOne<{
+        total_categories: number | string;
+        active_categories: number | string;
+        secret_categories: number | string;
+      }>(
+        `SELECT
+           COUNT(*) as total_categories,
+           COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) as active_categories,
+           COALESCE(SUM(CASE WHEN is_secret = 1 THEN 1 ELSE 0 END), 0) as secret_categories
+         FROM categories`
+      ),
+      req.db.queryOne<{
+        total_services: number | string;
+        active_services: number | string;
+        inactive_services: number | string;
+        custom_named_services: number | string;
+      }>(
+        `SELECT
+           COUNT(*) as total_services,
+           COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) as active_services,
+           COALESCE(SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END), 0) as inactive_services,
+           COALESCE(SUM(CASE WHEN COALESCE(custom_service_name, '') != '' THEN 1 ELSE 0 END), 0) as custom_named_services
+         FROM services`
+      ),
+      req.db.queryOne<{ c: number | string }>(
+        `SELECT COUNT(*) as c
+         FROM services s
+         JOIN categories c ON c.id = s.category_id
+         LEFT JOIN providers p ON p.id = s.provider_id
+         LEFT JOIN provider_service_mappings psm
+           ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+         WHERE s.is_active = 1
+           AND c.is_active = 1
+           AND c.is_secret = 0
+           AND (s.provider_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active' AND COALESCE(psm.is_available, 1) = 1))`
+      ),
+      req.db.queryOne<{
+        hidden_total: number | string;
+        service_inactive: number | string;
+        category_inactive: number | string;
+        category_secret: number | string;
+        provider_missing: number | string;
+        provider_inactive: number | string;
+        mapping_unavailable: number | string;
+      }>(
+        `SELECT
+           COUNT(*) as hidden_total,
+           COALESCE(SUM(CASE WHEN s.is_active = 0 THEN 1 ELSE 0 END), 0) as service_inactive,
+           COALESCE(SUM(CASE WHEN c.is_active = 0 THEN 1 ELSE 0 END), 0) as category_inactive,
+           COALESCE(SUM(CASE WHEN c.is_secret = 1 THEN 1 ELSE 0 END), 0) as category_secret,
+           COALESCE(SUM(CASE WHEN s.provider_id IS NOT NULL AND p.id IS NULL THEN 1 ELSE 0 END), 0) as provider_missing,
+           COALESCE(SUM(CASE WHEN p.status IS NOT NULL AND p.status != 'active' THEN 1 ELSE 0 END), 0) as provider_inactive,
+           COALESCE(SUM(CASE WHEN COALESCE(psm.is_available, 1) = 0 THEN 1 ELSE 0 END), 0) as mapping_unavailable
+         FROM services s
+         JOIN categories c ON c.id = s.category_id
+         LEFT JOIN providers p ON p.id = s.provider_id
+         LEFT JOIN provider_service_mappings psm
+           ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+         WHERE NOT (
+           s.is_active = 1
+           AND c.is_active = 1
+           AND c.is_secret = 0
+           AND (s.provider_id IS NULL OR (p.id IS NOT NULL AND p.status = 'active' AND COALESCE(psm.is_available, 1) = 1))
+         )`
+      ),
+      req.db.queryOne<{ code: string }>(
+        'SELECT code FROM currencies WHERE is_default = 1 AND is_active = 1 LIMIT 1'
+      ),
+      req.db.queryOne<{ c: number | string }>(
+        `SELECT COUNT(*) as c
+         FROM services s
+         LEFT JOIN provider_service_mappings psm
+           ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+         WHERE s.provider_id IS NOT NULL
+           AND COALESCE(s.provider_service_id, '') != ''
+           AND psm.id IS NULL`
+      ),
+      req.db.query<{
+        id: number;
+        name: string;
+        api_url: string;
+        api_key_enc: string;
+        api_version: ProviderApiVersion;
+        detected_format: string;
+        balance: number;
+        currency: string;
+        status: string;
+        auto_sync_enabled: number;
+        sync_interval_minutes: number;
+        last_service_sync_at: string | null;
+        last_sync_at: string | null;
+        last_fetched_count: number;
+        unavailable_service_count: number;
+        last_sync_error: string;
+        last_sync_error_at: string | null;
+        imported_count: number | string;
+        active_imported_count: number | string;
+        missing_mappings_count: number | string;
+      }>(
+        `SELECT p.id, p.name, p.api_url, p.api_key_enc, p.api_version, p.detected_format,
+                p.balance, p.currency, p.status, p.auto_sync_enabled, p.sync_interval_minutes,
+                p.last_service_sync_at, p.last_sync_at, p.last_fetched_count,
+                p.unavailable_service_count, p.last_sync_error, p.last_sync_error_at,
+                (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id) as imported_count,
+                (SELECT COUNT(*) FROM services s WHERE s.provider_id = p.id AND s.is_active = 1) as active_imported_count,
+                (SELECT COUNT(*) FROM services s
+                 LEFT JOIN provider_service_mappings psm
+                   ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+                 WHERE s.provider_id = p.id AND COALESCE(s.provider_service_id, '') != '' AND psm.id IS NULL) as missing_mappings_count
+         FROM providers p
+         ORDER BY p.id ASC`
+      ),
+    ]);
+
+  const catalogQueryMs = Date.now() - catalogStarted;
+  const panelCurrency = String(defaultCurrencyRow?.code || 'USD').toUpperCase();
+
+  const providerDiagnostics = await Promise.all(
+    providerRows.map(async (p) => {
+      const providerCurrency = String(p.currency || 'USD').toUpperCase();
+      const currencyMismatch = Boolean(providerCurrency && providerCurrency !== panelCurrency);
+      const baseDiag = {
+        id: Number(p.id),
+        name: p.name,
+        api_url: p.api_url,
+        status: p.status,
+        api_version: p.api_version || 'auto',
+        detected_format: p.detected_format || '',
+        balance: Number(p.balance || 0),
+        currency: providerCurrency,
+        panel_currency: panelCurrency,
+        currency_mismatch: currencyMismatch,
+        auto_sync_enabled: Number(p.auto_sync_enabled) === 1,
+        sync_interval_minutes: Number(p.sync_interval_minutes || 15),
+        last_service_sync_at: p.last_service_sync_at || p.last_sync_at || null,
+        last_fetched_count: Number(p.last_fetched_count || 0),
+        imported_count: Number(p.imported_count || 0),
+        active_imported_count: Number(p.active_imported_count || 0),
+        unavailable_count: Number(p.unavailable_service_count || 0),
+        missing_mappings_count: Number(p.missing_mappings_count || 0),
+        last_sync_error: p.last_sync_error || '',
+        last_sync_error_at: p.last_sync_error_at || null,
+        live_probe: null as null | {
+          checked: boolean;
+          reachable: boolean;
+          latency_ms: number;
+          adapter: string;
+          balance: number | null;
+          currency: string | null;
+          remote_services_count: number | null;
+          unimported_count: number | null;
+          error: string;
+        },
+      };
+
+      if (!runLiveProbe) {
+        return baseDiag;
+      }
+
+      if (p.status !== 'active') {
+        baseDiag.live_probe = {
+          checked: false,
+          reachable: false,
+          latency_ms: 0,
+          adapter: p.detected_format || p.api_version || 'auto',
+          balance: null,
+          currency: null,
+          remote_services_count: null,
+          unimported_count: null,
+          error: 'Provider is currently set to inactive.',
+        };
+        return baseDiag;
+      }
+
+      const apiKey = decryptSecret(p.api_key_enc);
+      if (!apiKey) {
+        baseDiag.live_probe = {
+          checked: true,
+          reachable: false,
+          latency_ms: 0,
+          adapter: p.detected_format || p.api_version || 'auto',
+          balance: null,
+          currency: null,
+          remote_services_count: null,
+          unimported_count: null,
+          error: 'API key could not be decrypted. Edit provider and re-save API key.',
+        };
+        return baseDiag;
+      }
+
+      const probeStart = Date.now();
+      try {
+        const detected = await detectProviderAdapter(p.api_url, apiKey, p.api_version || 'auto');
+        let remoteServicesCount: number | null = null;
+        let unimportedCount: number | null = null;
+
+        if (runDeepRemoteCount) {
+          try {
+            const remoteList = await fetchProviderServices(p.api_url, apiKey, detected.adapter);
+            remoteServicesCount = remoteList.length;
+            const localRemoteIds = await req.db.query<{ provider_service_id: string }>(
+              'SELECT provider_service_id FROM services WHERE provider_id = ? AND provider_service_id IS NOT NULL',
+              [p.id]
+            );
+            const localSet = new Set(localRemoteIds.map((r) => String(r.provider_service_id)));
+            unimportedCount = remoteList.filter((r) => !localSet.has(r.service)).length;
+          } catch {
+            // Keep balance handshake success even if deep services list probe fails
+          }
+        }
+
+        const balVal =
+          detected.balanceData.balance !== undefined && Number.isFinite(Number(detected.balanceData.balance))
+            ? Number(detected.balanceData.balance)
+            : null;
+        const balCur = detected.balanceData.currency ? String(detected.balanceData.currency).toUpperCase() : providerCurrency;
+
+        baseDiag.live_probe = {
+          checked: true,
+          reachable: !detected.balanceData.error,
+          latency_ms: Date.now() - probeStart,
+          adapter: detected.adapter,
+          balance: balVal,
+          currency: balCur,
+          remote_services_count: remoteServicesCount,
+          unimported_count: unimportedCount,
+          error: detected.balanceData.error ? String(detected.balanceData.error) : '',
+        };
+      } catch (err) {
+        baseDiag.live_probe = {
+          checked: true,
+          reachable: false,
+          latency_ms: Date.now() - probeStart,
+          adapter: p.detected_format || p.api_version || 'auto',
+          balance: null,
+          currency: null,
+          remote_services_count: null,
+          unimported_count: null,
+          error: err instanceof Error ? err.message : 'Live API probe failed.',
+        };
+      }
+      return baseDiag;
+    })
+  );
+
+  const undetectedFormatCount = providerDiagnostics.filter(
+    (p) => p.status === 'active' && p.api_version === 'auto' && !p.detected_format
+  ).length;
+  const currencyMismatchCount = providerDiagnostics.filter((p) => p.currency_mismatch).length;
+
+  res.json({
+    checked_at: nowSqlStr(),
+    db_dialect: req.db.dialect,
+    catalog_query_ms: catalogQueryMs,
+    panel_currency: panelCurrency,
+    summary: {
+      total_categories: Number(catStats?.total_categories || 0),
+      active_categories: Number(catStats?.active_categories || 0),
+      secret_categories: Number(catStats?.secret_categories || 0),
+      total_services: Number(svcStats?.total_services || 0),
+      active_services: Number(svcStats?.active_services || 0),
+      inactive_services: Number(svcStats?.inactive_services || 0),
+      custom_named_services: Number(svcStats?.custom_named_services || 0),
+      visible_in_new_order: Number(visibleRow?.c || 0),
+      hidden_total: Number(hiddenRow?.hidden_total || 0),
+      hidden_breakdown: {
+        service_inactive: Number(hiddenRow?.service_inactive || 0),
+        category_inactive: Number(hiddenRow?.category_inactive || 0),
+        category_secret: Number(hiddenRow?.category_secret || 0),
+        provider_missing: Number(hiddenRow?.provider_missing || 0),
+        provider_inactive: Number(hiddenRow?.provider_inactive || 0),
+        mapping_unavailable: Number(hiddenRow?.mapping_unavailable || 0),
+      },
+      repairable: {
+        missing_mappings_count: Number(missingMappingsRow?.c || 0),
+        undetected_format_count: undetectedFormatCount,
+        currency_mismatch_count: currencyMismatchCount,
+      },
+    },
+    providers: providerDiagnostics,
+  });
+});
+
+adminRouter.post('/diagnostics/auto-fix', requirePermission('providers'), async (req, res) => {
+  const fixMappings = req.body?.fix_mappings !== false;
+  const detectAdapters = req.body?.detect_adapters !== false;
+  const syncStale = req.body?.sync_stale !== false;
+  const forceSync = Boolean(req.body?.force_sync);
+
+  let fixedAdapters = 0;
+  let createdMappings = 0;
+  let syncedProviders = 0;
+  let servicesUpdated = 0;
+  let servicesImported = 0;
+  const errors: string[] = [];
+
+  if (fixMappings) {
+    const missingRows = await req.db.query<{
+      id: number;
+      provider_id: number;
+      provider_service_id: string;
+      provider_rate: number;
+    }>(
+      `SELECT s.id, s.provider_id, s.provider_service_id, s.provider_rate
+       FROM services s
+       LEFT JOIN provider_service_mappings psm
+         ON psm.provider_id = s.provider_id AND psm.provider_service_id = s.provider_service_id
+       WHERE s.provider_id IS NOT NULL
+         AND COALESCE(s.provider_service_id, '') != ''
+         AND psm.id IS NULL`
+    );
+
+    if (missingRows.length > 0) {
+      const now = nowSqlStr();
+      await req.db.transaction(async (tx) => {
+        for (const row of missingRows) {
+          const ins = await tx.execute(
+            `INSERT INTO provider_service_mappings (
+               provider_id, provider_service_id, service_id, last_remote_rate, is_available, last_seen_at, updated_at
+             ) VALUES (?, ?, ?, ?, 1, ?, ?)
+             ON CONFLICT (provider_id, provider_service_id) DO NOTHING`,
+            [row.provider_id, row.provider_service_id, row.id, Number(row.provider_rate || 0), now, now]
+          );
+          if (ins.changes > 0) createdMappings++;
+        }
+      });
+    }
+  }
+
+  if (detectAdapters) {
+    const activeProviders = await req.db.query<{
+      id: number;
+      name: string;
+      api_url: string;
+      api_key_enc: string;
+      api_version: ProviderApiVersion;
+      detected_format: string;
+      last_sync_error: string;
+    }>(
+      "SELECT id, name, api_url, api_key_enc, api_version, detected_format, last_sync_error FROM providers WHERE status = 'active' ORDER BY id ASC"
+    );
+
+    for (const p of activeProviders) {
+      if (p.detected_format && !p.last_sync_error) continue;
+      const apiKey = decryptSecret(p.api_key_enc);
+      if (!apiKey) {
+        errors.push(`${p.name}: API key could not be decrypted.`);
+        continue;
+      }
+      try {
+        const detected = await detectProviderAdapter(p.api_url, apiKey, p.api_version || 'auto');
+        const nextBalance =
+          detected.balanceData.balance !== undefined && Number.isFinite(Number(detected.balanceData.balance))
+            ? Number(detected.balanceData.balance)
+            : null;
+        const nextCurrency = detected.balanceData.currency
+          ? String(detected.balanceData.currency).slice(0, 12)
+          : null;
+        const now = nowSqlStr();
+        if (nextBalance !== null) {
+          await req.db.execute(
+            "UPDATE providers SET balance = ?, currency = COALESCE(?, currency), detected_format = ?, last_sync_at = ?, last_sync_error = '', last_sync_error_at = NULL WHERE id = ?",
+            [nextBalance, nextCurrency, detected.adapter, now, p.id]
+          );
+        } else {
+          await req.db.execute(
+            "UPDATE providers SET detected_format = ?, last_sync_at = ?, last_sync_error = '', last_sync_error_at = NULL WHERE id = ?",
+            [detected.adapter, now, p.id]
+          );
+        }
+        fixedAdapters++;
+      } catch (err) {
+        errors.push(`${p.name}: ${err instanceof Error ? err.message : 'Adapter detection failed'}`);
+      }
+    }
+  }
+
+  if (syncStale || forceSync) {
+    const batchRes = await runDueProviderAutoSyncs(req.db, { forceAll: forceSync });
+    syncedProviders = batchRes.synced_providers;
+    servicesUpdated = batchRes.services_updated;
+    servicesImported = batchRes.services_imported;
+    errors.push(...batchRes.errors);
+  }
+
+  await logActivity(
+    req.db,
+    req.user!.id,
+    'diagnostics_auto_fix',
+    `Auto-fix: adapters=${fixedAdapters}, mappings=${createdMappings}, synced=${syncedProviders}, updated=${servicesUpdated}, imported=${servicesImported}`,
+    getClientIp(req)
+  );
+
+  res.json({
+    ok: errors.length === 0,
+    fixed_adapters: fixedAdapters,
+    created_mappings: createdMappings,
+    synced_providers: syncedProviders,
+    services_updated: servicesUpdated,
+    services_imported: servicesImported,
+    errors,
+  });
 });
 
 // 5. Orders & Tasks
@@ -1951,13 +2719,35 @@ adminRouter.put('/tasks/:id', requirePermission('orders'), async (req, res) => {
 
 // 6. Payments, Methods & Bank Accounts
 adminRouter.get('/payments', requirePermission('payments'), async (req, res) => {
-  const payments = await req.db.query(
-    `SELECT p.*, u.username, COALESCE(pm.name, 'Admin Adjustment') as method_name
-     FROM payments p
-     JOIN users u ON u.id = p.user_id
-     LEFT JOIN payment_methods pm ON pm.id = p.method_id
-     ORDER BY p.id DESC LIMIT 250`
-  );
+  const status = String(req.query.status || 'all').trim().toLowerCase();
+  const q = String(req.query.q || '').trim().toLowerCase();
+  let sql = `
+    SELECT p.*, u.username, u.email as user_email, u.first_name as user_first_name,
+           u.last_name as user_last_name, COALESCE(pm.name, 'Admin Adjustment') as method_name
+    FROM payments p
+    JOIN users u ON u.id = p.user_id
+    LEFT JOIN payment_methods pm ON pm.id = p.method_id
+    WHERE 1=1
+  `;
+  const params: (string | number)[] = [];
+  if (status && status !== 'all') {
+    sql += ' AND p.status = ?';
+    params.push(status);
+  }
+  if (q) {
+    const numId = Number(q);
+    if (Number.isInteger(numId) && numId > 0) {
+      sql +=
+        ' AND (p.id = ? OR LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(p.transaction_ref) LIKE ? OR LOWER(p.payment_reference) LIKE ?)';
+      params.push(numId, `%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+    } else {
+      sql +=
+        ' AND (LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(p.transaction_ref) LIKE ? OR LOWER(p.payment_reference) LIKE ?)';
+      params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+    }
+  }
+  sql += ' ORDER BY p.id DESC LIMIT 250';
+  const payments = await req.db.query(sql, params);
   res.json({ payments });
 });
 
@@ -1978,7 +2768,7 @@ adminRouter.post('/payments/:id/approve', requirePermission('payments'), async (
       res.status(400).json({ error: 'Only pending payments can be approved.' });
       return;
     }
-    res.json({ ok: true });
+    res.json({ ok: true, credited: result.credited, paymentReference: result.paymentReference });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Approval failed.' });
   }
@@ -1990,19 +2780,54 @@ adminRouter.post('/payments/:id/reject', requirePermission('payments'), async (r
     res.status(400).json({ error: 'Invalid payment ID.' });
     return;
   }
-  const p = await req.db.queryOne<{ status: string }>('SELECT status FROM payments WHERE id = ?', [
-    paymentId,
-  ]);
+  const reason = String(req.body?.reason || '').trim().slice(0, 400);
+  const p = await req.db.queryOne<{ id: number; user_id: number; status: string; payment_reference: string }>(
+    'SELECT id, user_id, status, payment_reference FROM payments WHERE id = ?',
+    [paymentId]
+  );
   if (!p || p.status !== 'pending') {
     res.status(400).json({ error: 'Only pending payments can be rejected.' });
     return;
   }
-  await req.db.execute("UPDATE payments SET status = 'rejected', updated_at = ? WHERE id = ?", [
-    nowSqlStr(),
-    paymentId,
-  ]);
-  await logActivity(req.db, req.user!.id, 'payment_rejected', `Rejected payment #${paymentId}`, getClientIp(req));
+  const upd = await req.db.execute(
+    `UPDATE payments
+     SET status = 'rejected',
+         failure_reason = ?,
+         updated_at = ?
+     WHERE id = ? AND status = 'pending'`,
+    [reason || 'Rejected by administrator', nowSqlStr(), paymentId]
+  );
+  if (upd.changes === 0) {
+    res.status(400).json({ error: 'Only pending payments can be rejected.' });
+    return;
+  }
+  await logActivity(
+    req.db,
+    req.user!.id,
+    'payment_rejected',
+    `Rejected payment #${paymentId} (${p.payment_reference || `PAY-${paymentId}`}, user #${p.user_id})${reason ? `: ${reason}` : ''}`,
+    getClientIp(req)
+  );
   res.json({ ok: true });
+});
+
+adminRouter.post('/payments/:id/refund', requirePermission('payments'), async (req, res) => {
+  const paymentId = parsePositiveIntId(req.params.id);
+  if (!paymentId) {
+    res.status(400).json({ error: 'Invalid payment ID.' });
+    return;
+  }
+  const reason = String(req.body?.reason || '').trim().slice(0, 380);
+  try {
+    const result = await reverseCompletedPayment(req.db, paymentId, {
+      actorUserId: req.user!.id,
+      ipAddress: getClientIp(req),
+      reason,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to reverse payment.' });
+  }
 });
 
 adminRouter.get('/payment-methods', requirePermission('payments'), async (req, res) => {
@@ -2031,6 +2856,18 @@ const gatewayConfigSchema = z
   })
   .optional();
 
+const supportedCurrenciesInputSchema = z
+  .union([z.array(z.string().trim().min(2).max(8)), z.string().max(400)])
+  .optional();
+
+function normalizeSupportedCurrenciesInput(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (Array.isArray(raw)) {
+    return parseSupportedCurrencies(raw.join(',')).join(',');
+  }
+  return parseSupportedCurrencies(String(raw)).join(',');
+}
+
 const paymentMethodCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   slug: z.string().trim().min(1).max(80).optional(),
@@ -2040,12 +2877,17 @@ const paymentMethodCreateSchema = z.object({
   fee_pct: z.coerce.number().finite().min(0).max(100).default(0),
   bonus_pct: z.coerce.number().finite().min(0).max(500).default(0),
   instructions: z.string().max(2000).default(''),
+  supported_currencies: supportedCurrenciesInputSchema,
   is_active: z.boolean().default(true),
   sort_order: z.coerce.number().int().min(0).max(1000).default(10),
   config: gatewayConfigSchema,
 });
 
 adminRouter.post('/payment-methods', requirePermission('payments'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can configure payment methods and deposit limits.' });
+    return;
+  }
   const parsed = paymentMethodCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment method data.' });
@@ -2072,12 +2914,13 @@ adminRouter.post('/payment-methods', requirePermission('payments'), async (req, 
     slug = `${baseSlug}-${Date.now().toString(36).slice(-4)}`;
   }
 
+  const supportedCurrencies = normalizeSupportedCurrenciesInput(d.supported_currencies) ?? '';
   const configEnc = mergeGatewayConfig('', d.config);
   const ins = await req.db.execute(
     `INSERT INTO payment_methods (
       name, slug, type, min_amount, max_amount, fee_pct, bonus_pct,
-      instructions, config_enc, is_active, sort_order
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      instructions, supported_currencies, config_enc, is_active, sort_order
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       d.name,
       slug,
@@ -2087,6 +2930,7 @@ adminRouter.post('/payment-methods', requirePermission('payments'), async (req, 
       d.fee_pct,
       d.bonus_pct,
       d.instructions,
+      supportedCurrencies,
       configEnc,
       d.is_active ? 1 : 0,
       d.sort_order,
@@ -2104,6 +2948,7 @@ const paymentMethodUpdateSchema = z.object({
   fee_pct: z.coerce.number().finite().min(0).max(100).optional(),
   bonus_pct: z.coerce.number().finite().min(0).max(500).optional(),
   instructions: z.string().max(2000).optional(),
+  supported_currencies: supportedCurrenciesInputSchema,
   is_active: z.boolean().optional(),
   sort_order: z.coerce.number().int().min(0).max(1000).optional(),
   config: gatewayConfigSchema,
@@ -2111,6 +2956,10 @@ const paymentMethodUpdateSchema = z.object({
 });
 
 adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can update payment methods and deposit limits.' });
+    return;
+  }
   const id = parsePositiveIntId(req.params.id);
   if (!id) {
     res.status(400).json({ error: 'Invalid payment method ID.' });
@@ -2140,6 +2989,7 @@ adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (re
     d.config !== undefined || (d.clear_secrets && d.clear_secrets.length > 0)
       ? mergeGatewayConfig(existing.config_enc, d.config, d.clear_secrets || [])
       : existing.config_enc;
+  const nextSupportedCurrencies = normalizeSupportedCurrenciesInput(d.supported_currencies);
 
   await req.db.execute(
     `UPDATE payment_methods SET
@@ -2150,6 +3000,7 @@ adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (re
        fee_pct = COALESCE(?, fee_pct),
        bonus_pct = COALESCE(?, bonus_pct),
        instructions = COALESCE(?, instructions),
+       supported_currencies = COALESCE(?, supported_currencies),
        config_enc = ?,
        is_active = COALESCE(?, is_active),
        sort_order = COALESCE(?, sort_order)
@@ -2162,6 +3013,7 @@ adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (re
       d.fee_pct ?? null,
       d.bonus_pct ?? null,
       d.instructions ?? null,
+      nextSupportedCurrencies ?? null,
       nextConfigEnc,
       d.is_active !== undefined ? (d.is_active ? 1 : 0) : null,
       d.sort_order ?? null,
@@ -2173,6 +3025,10 @@ adminRouter.put('/payment-methods/:id', requirePermission('payments'), async (re
 });
 
 adminRouter.delete('/payment-methods/:id', requirePermission('payments'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can delete payment methods.' });
+    return;
+  }
   const id = parsePositiveIntId(req.params.id);
   if (!id) {
     res.status(400).json({ error: 'Invalid payment method ID.' });
@@ -2195,6 +3051,10 @@ const bankAccountSchema = z.object({
 });
 
 adminRouter.post('/bank-accounts', requirePermission('payments'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can configure bank accounts.' });
+    return;
+  }
   const parsed = bankAccountSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bank account details.' });
@@ -2209,6 +3069,10 @@ adminRouter.post('/bank-accounts', requirePermission('payments'), async (req, re
 });
 
 adminRouter.delete('/bank-accounts/:id', requirePermission('payments'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can delete bank accounts.' });
+    return;
+  }
   const id = parsePositiveIntId(req.params.id);
   if (!id) {
     res.status(400).json({ error: 'Invalid bank account ID.' });
@@ -2477,6 +3341,16 @@ const URL_SETTING_KEYS = new Set([
 adminRouter.put('/settings', requirePermission('settings'), async (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
 
+  if (
+    (body.default_currency !== undefined ||
+      body.exchange_rate_provider !== undefined ||
+      body.exchangerate_api_key !== undefined) &&
+    req.user!.role !== 'superadmin'
+  ) {
+    res.status(403).json({ error: 'Only the Super Admin can modify currency and exchange-rate settings.' });
+    return;
+  }
+
   for (const [k, v] of Object.entries(body)) {
     if (!ALLOWED_SETTING_KEYS.has(k) || v === undefined || v === null) continue;
     const strVal = String(v).trim();
@@ -2519,11 +3393,36 @@ adminRouter.put('/settings', requirePermission('settings'), async (req, res) => 
     }
   }
 
+  let normalizedDefaultCurrency: string | null = null;
+  if (body.default_currency !== undefined && body.default_currency !== null) {
+    const code = String(body.default_currency).trim().toUpperCase();
+    const curRow = await req.db.queryOne<{ id: number; code: string }>(
+      'SELECT id, code FROM currencies WHERE UPPER(code) = ?',
+      [code]
+    );
+    if (!curRow) {
+      res.status(400).json({ error: `Currency "${code}" does not exist. Add it in Currency Settings first.` });
+      return;
+    }
+    normalizedDefaultCurrency = curRow.code.toUpperCase();
+  }
+
   await req.db.transaction(async (tx) => {
     for (const [k, v] of Object.entries(body)) {
       if (ALLOWED_SETTING_KEYS.has(k) && v !== undefined && v !== null) {
-        await setSetting(tx, k, String(v));
+        if (k === 'default_currency' && normalizedDefaultCurrency) {
+          await setSetting(tx, k, normalizedDefaultCurrency);
+        } else {
+          await setSetting(tx, k, String(v));
+        }
       }
+    }
+    if (normalizedDefaultCurrency) {
+      await tx.execute('UPDATE currencies SET is_default = 0');
+      await tx.execute(
+        'UPDATE currencies SET is_default = 1, is_active = 1, deposit_enabled = 1 WHERE UPPER(code) = ?',
+        [normalizedDefaultCurrency]
+      );
     }
     if (typeof body.smtp_pass === 'string' && body.smtp_pass.trim()) {
       await setSetting(tx, 'smtp_pass_enc', encryptSecret(body.smtp_pass.trim()));
@@ -2608,41 +3507,322 @@ adminRouter.put('/modules/:key', requirePermission('settings'), async (req, res)
   res.json({ ok: true });
 });
 
-adminRouter.post('/currencies', requirePermission('settings'), async (req, res) => {
-  const code = String(req.body?.code || '').trim().toUpperCase();
-  const symbol = String(req.body?.symbol || '').trim().slice(0, 8);
-  const rate = Number(req.body?.rate_to_usd || 1);
-  if (!/^[A-Z]{2,8}$/.test(code) || !symbol || !Number.isFinite(rate) || rate <= 0 || rate > 1_000_000) {
-    res.status(400).json({ error: 'Valid currency code (2-8 letters), symbol, and positive rate are required.' });
+adminRouter.get('/currencies', requirePermission('settings'), async (req, res) => {
+  const [currencies, settings] = await Promise.all([
+    req.db.query<DbCurrencyRow>('SELECT * FROM currencies ORDER BY is_default DESC, id ASC'),
+    getSettingsMap(req.db),
+  ]);
+  res.json({
+    currencies,
+    presets: CURRENCY_PRESETS,
+    fx: {
+      provider: settings.exchange_rate_provider || 'open_er_api',
+      last_synced_at: settings.fx_last_synced_at || null,
+      last_sync_error: settings.fx_last_sync_error || '',
+      api_key_configured: Boolean(
+        settings.exchangerate_api_key_enc || (process.env.EXCHANGERATE_API_KEY || '').trim()
+      ),
+    },
+  });
+});
+
+const fxSettingsSchema = z.object({
+  exchange_rate_provider: z.enum(['open_er_api', 'exchangerate_api_pro', 'manual']),
+  api_key: z.string().trim().max(300).optional(),
+  clear_api_key: z.boolean().optional(),
+});
+
+adminRouter.put('/currencies/fx-settings', requirePermission('settings'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can configure exchange-rate provider settings.' });
     return;
   }
-  await req.db.execute(
-    'INSERT INTO currencies (code, symbol, rate_to_usd, is_default, is_active) VALUES (?, ?, ?, 0, 1)',
-    [code, symbol, rate]
+  const parsed = fxSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid exchange-rate settings.' });
+    return;
+  }
+  const d = parsed.data;
+  await req.db.transaction(async (tx) => {
+    await setSetting(tx, 'exchange_rate_provider', d.exchange_rate_provider);
+    if (d.clear_api_key) {
+      await setSetting(tx, 'exchangerate_api_key_enc', '');
+    } else if (d.api_key) {
+      await setSetting(tx, 'exchangerate_api_key_enc', encryptSecret(d.api_key));
+    }
+    await logActivity(
+      tx,
+      req.user!.id,
+      'currency_fx_settings_updated',
+      `Set FX provider to ${d.exchange_rate_provider}`,
+      getClientIp(req)
+    );
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.post('/currencies/sync-rates', requirePermission('settings'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can sync live exchange rates.' });
+    return;
+  }
+  try {
+    const result = await syncLiveExchangeRates(req.db, { forceAutoOnProvider: true });
+    await logActivity(
+      req.db,
+      req.user!.id,
+      'currency_rates_synced',
+      `Synced ${result.updated_count} currency rates via ${result.provider}`,
+      getClientIp(req)
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to sync live exchange rates.',
+    });
+  }
+});
+
+const currencyCreateSchema = z.object({
+  code: z.string().trim().toUpperCase().regex(/^[A-Z]{2,8}$/, 'Currency code must be 2–8 letters (ISO 4217).'),
+  name: z.string().trim().min(1).max(80).optional(),
+  symbol: z.string().trim().min(1).max(8),
+  decimal_places: z.coerce.number().int().min(0).max(4).default(2),
+  symbol_position: z.enum(['prefix', 'suffix']).default('prefix'),
+  rate_mode: z.enum(['auto', 'manual']).default('auto'),
+  rate_to_usd: z.coerce.number().finite().positive().max(1_000_000).optional(),
+  manual_rate: z.coerce.number().finite().positive().max(1_000_000).optional(),
+  margin_pct: z.coerce.number().finite().min(-50).max(200).default(0),
+  min_deposit: z.coerce.number().finite().min(0).max(100_000_000).default(5),
+  max_deposit: z.coerce.number().finite().min(0).max(500_000_000).default(10000),
+  deposit_enabled: z.boolean().default(true),
+  is_active: z.boolean().default(true),
+  is_default: z.boolean().default(false),
+});
+
+adminRouter.post('/currencies', requirePermission('settings'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can add or configure currencies.' });
+    return;
+  }
+  const parsed = currencyCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid currency data.' });
+    return;
+  }
+  const d = parsed.data;
+  if (d.max_deposit < d.min_deposit) {
+    res.status(400).json({ error: 'max_deposit must be >= min_deposit.' });
+    return;
+  }
+
+  const dup = await req.db.queryOne<{ id: number }>(
+    'SELECT id FROM currencies WHERE UPPER(code) = ?',
+    [d.code]
   );
-  res.status(201).json({ ok: true });
+  if (dup) {
+    res.status(409).json({ error: `Currency ${d.code} already exists.` });
+    return;
+  }
+
+  const preset = CURRENCY_PRESETS.find((p) => p.code === d.code);
+  const baseRate = d.code === 'USD' ? 1 : Number(d.manual_rate ?? d.rate_to_usd ?? preset?.initial_rate_to_usd ?? 1);
+  const effectiveRate = computeEffectiveRate(baseRate, d.margin_pct, d.code);
+  const name = d.name || preset?.name || d.code;
+  const now = nowSqlStr();
+
+  const createdId = await req.db.transaction(async (tx) => {
+    if (d.is_default) {
+      await tx.execute('UPDATE currencies SET is_default = 0');
+      await setSetting(tx, 'default_currency', d.code);
+    }
+    const ins = await tx.execute(
+      `INSERT INTO currencies (
+        code, name, symbol, decimal_places, symbol_position, rate_to_usd, rate_mode,
+        auto_rate, manual_rate, margin_pct, min_deposit, max_deposit, deposit_enabled,
+        is_default, is_active, rate_updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        d.code,
+        name,
+        d.symbol,
+        d.decimal_places,
+        d.symbol_position,
+        effectiveRate,
+        d.rate_mode,
+        baseRate,
+        baseRate,
+        d.margin_pct,
+        d.min_deposit,
+        d.max_deposit,
+        d.is_default || d.deposit_enabled ? 1 : 0,
+        d.is_default ? 1 : 0,
+        d.is_default || d.is_active ? 1 : 0,
+        now,
+      ]
+    );
+    await logActivity(
+      tx,
+      req.user!.id,
+      'currency_created',
+      `Added currency ${d.code} (${d.symbol}, rate=${effectiveRate}, min=${d.min_deposit}, max=${d.max_deposit})`,
+      getClientIp(req)
+    );
+    return ins.lastInsertRowid;
+  });
+
+  res.status(201).json({ ok: true, id: createdId });
+});
+
+const currencyUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  symbol: z.string().trim().min(1).max(8).optional(),
+  decimal_places: z.coerce.number().int().min(0).max(4).optional(),
+  symbol_position: z.enum(['prefix', 'suffix']).optional(),
+  rate_mode: z.enum(['auto', 'manual']).optional(),
+  rate_to_usd: z.coerce.number().finite().positive().max(1_000_000).optional(),
+  manual_rate: z.coerce.number().finite().positive().max(1_000_000).optional(),
+  margin_pct: z.coerce.number().finite().min(-50).max(200).optional(),
+  min_deposit: z.coerce.number().finite().min(0).max(100_000_000).optional(),
+  max_deposit: z.coerce.number().finite().min(0).max(500_000_000).optional(),
+  deposit_enabled: z.boolean().optional(),
+  is_active: z.boolean().optional(),
+  is_default: z.boolean().optional(),
 });
 
 adminRouter.put('/currencies/:id', requirePermission('settings'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can update currency settings and exchange rates.' });
+    return;
+  }
   const id = parsePositiveIntId(req.params.id);
   if (!id) {
     res.status(400).json({ error: 'Invalid currency ID.' });
     return;
   }
-  const rate =
-    req.body?.rate_to_usd !== undefined ? Number(req.body.rate_to_usd) : null;
-  if (rate !== null && (!Number.isFinite(rate) || rate <= 0 || rate > 1_000_000)) {
-    res.status(400).json({ error: 'rate_to_usd must be a positive number.' });
+  const existing = await req.db.queryOne<DbCurrencyRow>('SELECT * FROM currencies WHERE id = ?', [id]);
+  if (!existing) {
+    res.status(404).json({ error: 'Currency not found.' });
     return;
   }
-  await req.db.execute(
-    'UPDATE currencies SET rate_to_usd = COALESCE(?, rate_to_usd), is_active = COALESCE(?, is_active) WHERE id = ?',
-    [
-      rate,
-      req.body?.is_active !== undefined ? (req.body.is_active ? 1 : 0) : null,
-      id,
-    ]
-  );
+
+  const parsed = currencyUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid currency update.' });
+    return;
+  }
+  const d = parsed.data;
+  const nextMin = d.min_deposit ?? Number(existing.min_deposit);
+  const nextMax = d.max_deposit ?? Number(existing.max_deposit);
+  if (nextMax < nextMin) {
+    res.status(400).json({ error: 'max_deposit must be >= min_deposit.' });
+    return;
+  }
+
+  const code = String(existing.code).toUpperCase();
+  if (Number(existing.is_default) === 1 && (d.is_active === false || d.deposit_enabled === false) && !d.is_default) {
+    res.status(400).json({ error: `Cannot disable the active default currency (${code}). Switch default currency first.` });
+    return;
+  }
+
+  const nextRateMode = d.rate_mode ?? (existing.rate_mode || 'auto');
+  const nextMargin = d.margin_pct ?? Number(existing.margin_pct ?? 0);
+  const nextManualRate =
+    code === 'USD'
+      ? 1
+      : d.manual_rate ?? d.rate_to_usd ?? Number(existing.manual_rate || existing.rate_to_usd || 1);
+  const baseAutoRate = code === 'USD' ? 1 : Number(existing.auto_rate || existing.rate_to_usd || 1);
+
+  let nextEffectiveRate = Number(existing.rate_to_usd);
+  if (code === 'USD') {
+    nextEffectiveRate = 1;
+  } else if (d.rate_to_usd !== undefined && d.manual_rate === undefined && d.rate_mode === undefined && d.margin_pct === undefined) {
+    nextEffectiveRate = Number(d.rate_to_usd);
+  } else if (nextRateMode === 'auto') {
+    nextEffectiveRate = computeEffectiveRate(baseAutoRate, nextMargin, code);
+  } else {
+    nextEffectiveRate = computeEffectiveRate(nextManualRate, nextMargin, code);
+  }
+
+  const now = nowSqlStr();
+
+  await req.db.transaction(async (tx) => {
+    if (d.is_default === true) {
+      await tx.execute('UPDATE currencies SET is_default = 0');
+      await setSetting(tx, 'default_currency', code);
+    }
+
+    await tx.execute(
+      `UPDATE currencies SET
+         name = COALESCE(?, name),
+         symbol = COALESCE(?, symbol),
+         decimal_places = COALESCE(?, decimal_places),
+         symbol_position = COALESCE(?, symbol_position),
+         rate_mode = ?,
+         manual_rate = ?,
+         margin_pct = ?,
+         rate_to_usd = ?,
+         min_deposit = ?,
+         max_deposit = ?,
+         deposit_enabled = ?,
+         is_active = ?,
+         is_default = ?,
+         rate_updated_at = ?
+       WHERE id = ?`,
+      [
+        d.name ?? null,
+        d.symbol ?? null,
+        d.decimal_places ?? null,
+        d.symbol_position ?? null,
+        nextRateMode,
+        nextManualRate,
+        nextMargin,
+        nextEffectiveRate,
+        nextMin,
+        nextMax,
+        d.is_default ? 1 : d.deposit_enabled !== undefined ? (d.deposit_enabled ? 1 : 0) : Number(existing.deposit_enabled ?? 1),
+        d.is_default ? 1 : d.is_active !== undefined ? (d.is_active ? 1 : 0) : Number(existing.is_active),
+        d.is_default ? 1 : Number(existing.is_default),
+        now,
+        id,
+      ]
+    );
+
+    await logActivity(
+      tx,
+      req.user!.id,
+      d.is_default ? 'default_currency_changed' : 'currency_updated',
+      d.is_default
+        ? `Set default currency to ${code}`
+        : `Updated currency ${code} (rate=${nextEffectiveRate}, mode=${nextRateMode}, margin=${nextMargin}%)`,
+      getClientIp(req)
+    );
+  });
+
+  res.json({ ok: true, rate_to_usd: nextEffectiveRate });
+});
+
+adminRouter.delete('/currencies/:id', requirePermission('settings'), async (req, res) => {
+  if (req.user!.role !== 'superadmin') {
+    res.status(403).json({ error: 'Only the Super Admin can delete currencies.' });
+    return;
+  }
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid currency ID.' });
+    return;
+  }
+  const existing = await req.db.queryOne<DbCurrencyRow>('SELECT * FROM currencies WHERE id = ?', [id]);
+  if (!existing) {
+    res.status(404).json({ error: 'Currency not found.' });
+    return;
+  }
+  if (existing.code.toUpperCase() === 'USD' || Number(existing.is_default) === 1) {
+    res.status(400).json({ error: 'Cannot delete the base USD settlement currency or the active default currency.' });
+    return;
+  }
+  await req.db.execute('DELETE FROM currencies WHERE id = ?', [id]);
+  await logActivity(req.db, req.user!.id, 'currency_deleted', `Deleted currency ${existing.code}`, getClientIp(req));
   res.json({ ok: true });
 });
 

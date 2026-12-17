@@ -94,6 +94,8 @@ CREATE TABLE IF NOT EXISTS services (
   provider_id INTEGER REFERENCES providers(id) ON DELETE SET NULL,
   provider_service_id TEXT,
   name TEXT NOT NULL,
+  original_service_name TEXT NOT NULL DEFAULT '',
+  custom_service_name TEXT NOT NULL DEFAULT '',
   description TEXT NOT NULL DEFAULT '',
   package_type TEXT NOT NULL DEFAULT 'default' CHECK (package_type IN ('default', 'package', 'custom_comments', 'subscriptions')),
   rate_per_1000 DOUBLE PRECISION NOT NULL CHECK (rate_per_1000 >= 0),
@@ -199,7 +201,10 @@ CREATE TABLE IF NOT EXISTS payments (
   total_credited DOUBLE PRECISION NOT NULL DEFAULT 0,
   transaction_ref TEXT NOT NULL DEFAULT '',
   proof_note TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'rejected')),
+  payment_reference TEXT NOT NULL DEFAULT '',
+  proof_image_data TEXT NOT NULL DEFAULT '',
+  failure_reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed', 'rejected', 'failed')),
   ip_address TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
@@ -361,15 +366,45 @@ ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_order_sync_at TEXT;
 ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
 ALTER TABLE providers ADD COLUMN IF NOT EXISTS api_version TEXT NOT NULL DEFAULT 'auto';
 ALTER TABLE providers ADD COLUMN IF NOT EXISTS detected_format TEXT NOT NULL DEFAULT '';
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_fetched_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS unavailable_service_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE providers ADD COLUMN IF NOT EXISTS last_sync_error_at TEXT;
 
 ALTER TABLE services ADD COLUMN IF NOT EXISTS margin_type TEXT NOT NULL DEFAULT 'percentage';
 ALTER TABLE services ADD COLUMN IF NOT EXISTS fixed_margin DOUBLE PRECISION NOT NULL DEFAULT 0;
 ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_price_locked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE services ADD COLUMN IF NOT EXISTS original_service_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_service_name TEXT NOT NULL DEFAULT '';
+UPDATE services SET original_service_name = name WHERE COALESCE(original_service_name, '') = '';
 
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_type TEXT NOT NULL DEFAULT 'manual';
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_session_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payload TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_reference TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS proof_image_data TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS failure_reason TEXT NOT NULL DEFAULT '';
+DO $$
+DECLARE
+  c RECORD;
+BEGIN
+  FOR c IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'payments'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%status%'
+  LOOP
+    EXECUTE format('ALTER TABLE payments DROP CONSTRAINT %I', c.conname);
+  END LOOP;
+END $$;
+ALTER TABLE payments
+  ADD CONSTRAINT payments_status_check
+  CHECK (status IN ('pending', 'completed', 'rejected', 'failed'));
+UPDATE payments SET payment_reference = 'PAY-' || id::TEXT WHERE COALESCE(payment_reference, '') = '';
 CREATE INDEX IF NOT EXISTS idx_payments_gateway_session ON payments(gateway_session_id) WHERE gateway_session_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_payment_reference ON payments(payment_reference) WHERE payment_reference != '';
+CREATE INDEX IF NOT EXISTS idx_payments_user_status ON payments(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_services_original_name ON services(LOWER(TRIM(original_service_name)));
 
 CREATE TABLE IF NOT EXISTS api_keys (
   id SERIAL PRIMARY KEY,
@@ -568,7 +603,8 @@ VALUES
   (2, 'add_users_supabase_uid', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
   (3, 'add_orders_refunded_amount', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
   (4, 'add_payment_gateway_and_provider_autosync', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
-  (5, 'api_v2_enterprise_system', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  (5, 'api_v2_enterprise_system', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (6, 'add_funds_catalog_diagnostics_and_service_renaming', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import type { AdminInstallStatus, CurrencyItem, PublicSiteConfig, SafeUser } from '@shared/types';
 import { apiFetch, setCsrfToken } from '@/lib/api';
+import { prefetchCatalog } from '@/lib/catalogCache';
 import { toSafeAssetUrl } from '@/utils/safeUrl';
 
 interface ModuleItem {
@@ -31,6 +32,7 @@ interface AppContextValue {
   activeCurrency: CurrencyItem;
   setActiveCurrencyCode: (code: string) => void;
   formatMoney: (usdAmount: number, decimals?: number) => string;
+  formatCurrencyAmount: (amount: number, currencyCode?: string, decimals?: number) => string;
   modules: Record<string, boolean>;
   news: NewsItem[];
   loading: boolean;
@@ -41,9 +43,16 @@ interface AppContextValue {
 
 const DEFAULT_CURRENCY: CurrencyItem = {
   id: 1,
-  code: 'USD',
-  symbol: '$',
-  rate_to_usd: 1,
+  code: 'INR',
+  name: 'Indian Rupee',
+  symbol: '₹',
+  decimal_places: 2,
+  symbol_position: 'prefix',
+  rate_to_usd: 84.5,
+  rate_mode: 'auto',
+  min_deposit: 50,
+  max_deposit: 500000,
+  deposit_enabled: 1,
   is_default: 1,
   is_active: 1,
 };
@@ -71,9 +80,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => readStoredTheme() || 'dark');
   const [currencies, setCurrencies] = useState<CurrencyItem[]>([DEFAULT_CURRENCY]);
-  const [currencyCode, setCurrencyCode] = useState<string>(
-    () => localStorage.getItem('starpro_currency') || 'USD'
-  );
+  const [currencyCode, setCurrencyCode] = useState<string>(() => {
+    try {
+      return (localStorage.getItem('starpro_currency') || '').trim().toUpperCase();
+    } catch {
+      return '';
+    }
+  });
   const [modules, setModules] = useState<Record<string, boolean>>({});
   const [news, setNews] = useState<NewsItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -130,7 +143,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!readStoredTheme()) {
         setThemeModeState(boot.site.theme_mode === 'light' ? 'light' : 'dark');
       }
-      setCurrencies(boot.currencies.length ? boot.currencies : [DEFAULT_CURRENCY]);
+      const nextCurrencies = boot.currencies.length ? boot.currencies : [DEFAULT_CURRENCY];
+      setCurrencies(nextCurrencies);
+      const serverDefault =
+        nextCurrencies.find((c) => c.is_default === 1)?.code ||
+        boot.site.default_currency ||
+        'INR';
+      setCurrencyCode((prev) => {
+        if (prev && nextCurrencies.some((c) => c.code === prev)) return prev;
+        return serverDefault;
+      });
       const modMap: Record<string, boolean> = {};
       for (const m of boot.modules) {
         modMap[m.key] = m.enabled === 1;
@@ -139,6 +161,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setNews(boot.news);
       setUser(me.user);
       if (me.csrfToken) setCsrfToken(me.csrfToken);
+      prefetchCatalog(me.user ? me.user.id : null);
 
       // Apply dynamic branding to CSS variables, title, and favicon
       document.documentElement.style.setProperty('--brand-primary', boot.site.primary_color || '#6366f1');
@@ -165,8 +188,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshAll]);
 
   const setActiveCurrencyCode = useCallback((code: string) => {
-    setCurrencyCode(code);
-    localStorage.setItem('starpro_currency', code);
+    const normalized = code.trim().toUpperCase();
+    setCurrencyCode(normalized);
+    try {
+      localStorage.setItem('starpro_currency', normalized);
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   const activeCurrency =
@@ -175,10 +203,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     currencies[0] ||
     DEFAULT_CURRENCY;
 
+  const formatCurrencyAmount = useCallback(
+    (amount: number, targetCode?: string, decimalsOverride?: number) => {
+      const code = (targetCode || activeCurrency.code || 'INR').toUpperCase();
+      const target =
+        currencies.find((c) => c.code === code) ||
+        (code === 'USD'
+          ? { symbol: '$', decimal_places: 2, symbol_position: 'prefix' as const }
+          : activeCurrency);
+      const dec =
+        decimalsOverride !== undefined
+          ? decimalsOverride
+          : Math.min(4, Math.max(0, Number(target.decimal_places ?? 2)));
+      const numStr = Number(amount || 0).toFixed(dec);
+      return target.symbol_position === 'suffix'
+        ? `${numStr} ${target.symbol}`
+        : `${target.symbol}${numStr}`;
+    },
+    [currencies, activeCurrency]
+  );
+
   const formatMoney = useCallback(
-    (usdAmount: number, decimals = 2) => {
-      const converted = Number(usdAmount || 0) * activeCurrency.rate_to_usd;
-      return `${activeCurrency.symbol}${converted.toFixed(decimals)}`;
+    (usdAmount: number, decimals?: number) => {
+      const converted = Number(usdAmount || 0) * Number(activeCurrency.rate_to_usd || 1);
+      const dec =
+        decimals !== undefined
+          ? decimals
+          : Math.min(4, Math.max(0, Number(activeCurrency.decimal_places ?? 2)));
+      const numStr = converted.toFixed(dec);
+      return activeCurrency.symbol_position === 'suffix'
+        ? `${numStr} ${activeCurrency.symbol}`
+        : `${activeCurrency.symbol}${numStr}`;
     },
     [activeCurrency]
   );
@@ -196,6 +251,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         activeCurrency,
         setActiveCurrencyCode,
         formatMoney,
+        formatCurrencyAmount,
         modules,
         news,
         loading,

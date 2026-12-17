@@ -2294,12 +2294,12 @@ describe('StarproSMM Full Integration Suite', () => {
       }>(baseUrl, adminJar, 'POST', '/api/admin/database/verify');
       assert.equal(verifyRes.status, 200);
       assert.equal(verifyRes.data.ok, true);
-      assert.equal(verifyRes.data.expected_migration_version, 5);
+      assert.equal(verifyRes.data.expected_migration_version, 8);
       assert.equal(verifyRes.data.missing_tables.length, 0);
       assert.ok(verifyRes.data.present_tables.includes('api_keys'));
       assert.ok(verifyRes.data.present_tables.includes('provider_service_mappings'));
       assert.ok(verifyRes.data.present_tables.includes('wallet_transactions'));
-      assert.ok(verifyRes.data.applied_migrations.some((m) => m.version === 5));
+      assert.ok(verifyRes.data.applied_migrations.some((m) => m.version === 8));
 
       const reportsRes = await reqJson<{
         database: {
@@ -2435,6 +2435,884 @@ describe('StarproSMM Full Integration Suite', () => {
       await freshDb.close();
     }
   });
+
+  it('validates Add Funds lifecycle, single-credit idempotency, Super Admin config lock, New Order filtering/diagnostics, and individual/bulk/same-name service renaming', async () => {
+    const custJar = new CookieJar();
+    const custLogin = await reqJson(baseUrl, custJar, 'POST', '/api/auth/login', {
+      identifier: 'creator1',
+      password: 'UpdatedPass!2026',
+    });
+    assert.equal(custLogin.status, 200);
+
+    // 1. Add Funds validation: limits, duplicate UTR prevention, receipt upload, unique payment_reference
+    const methodsRes = await reqJson<{
+      methods: Array<{ id: number; name: string; type: string; min_amount: number; max_amount: number; is_automated: boolean }>;
+    }>(baseUrl, custJar, 'GET', '/api/panel/funds/methods');
+    assert.equal(methodsRes.status, 200);
+    const manualMethod = methodsRes.data.methods.find((m) => !m.is_automated);
+    assert.ok(manualMethod, 'Should have a manual payment method configured');
+
+    const tooLow = await reqJson(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: manualMethod.id,
+      amount: Math.max(0.01, manualMethod.min_amount - 1),
+      transaction_ref: 'UTR-TOO-LOW-1',
+    });
+    assert.equal(tooLow.status, 400);
+
+    const tooHigh = await reqJson(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: manualMethod.id,
+      amount: manualMethod.max_amount + 50000,
+      transaction_ref: 'UTR-TOO-HIGH-1',
+    });
+    assert.equal(tooHigh.status, 400);
+
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const dep1 = await reqJson<{
+      paymentId: number;
+      paymentReference: string;
+      status: string;
+      totalCredited: number;
+    }>(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: manualMethod.id,
+      amount: 25,
+      transaction_ref: 'UTR-UNIQUE-9901',
+      proof_note: 'Paid via IMPS transfer',
+      proof_image_data: tinyPng,
+    });
+    assert.equal(dep1.status, 201);
+    assert.ok(dep1.data.paymentReference.startsWith('PAY-'));
+    assert.equal(dep1.data.status, 'pending');
+
+    // Duplicate UTR blocked with 409
+    const dupDep = await reqJson(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: manualMethod.id,
+      amount: 25,
+      transaction_ref: 'UTR-UNIQUE-9901',
+    });
+    assert.equal(dupDep.status, 409);
+
+    // Ordinary customer cannot approve own deposit or configure payment methods
+    const selfApprove = await reqJson(baseUrl, custJar, 'POST', `/api/admin/payments/${dep1.data.paymentId}/approve`);
+    assert.equal(selfApprove.status, 403);
+    const nonAdminCfg = await reqJson(baseUrl, custJar, 'POST', '/api/admin/payment-methods', {
+      name: 'Hack',
+      type: 'custom',
+      min_amount: 1,
+      max_amount: 100,
+    });
+    assert.equal(nonAdminCfg.status, 403);
+
+    // Non-superadmin staff with payments permission can approve/reject deposits, but gets 403 changing gateway settings
+    const staffEmail = `paystaff_${Date.now()}@example.com`;
+    const staffCreate = await reqJson<{ user: { id: number } }>(baseUrl, adminJar, 'POST', '/api/admin/users', {
+      username: 'paystaff1',
+      email: staffEmail,
+      password: 'StaffPassword!123',
+      role: 'staff',
+      permissions: { payments: true },
+    });
+    assert.equal(staffCreate.status, 201);
+    const staffJar = new CookieJar();
+    const staffLogin = await reqJson(baseUrl, staffJar, 'POST', '/api/auth/login', {
+      identifier: 'paystaff1',
+      password: 'StaffPassword!123',
+    });
+    assert.equal(staffLogin.status, 200);
+    const staffCfgAttempt = await reqJson(baseUrl, staffJar, 'PUT', `/api/admin/payment-methods/${manualMethod.id}`, {
+      min_amount: 2,
+    });
+    assert.equal(staffCfgAttempt.status, 403);
+
+    // Approve dep1 and verify exact single-credit + ledger + audit log + repeated approve blocked
+    const uBeforeRes = await reqJson<{ user: { id: number; balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me');
+    const balBefore = Number(uBeforeRes.data.user.balance);
+    const approve1 = await reqJson<{ ok: boolean; credited: number; paymentReference: string }>(
+      baseUrl,
+      adminJar,
+      'POST',
+      `/api/admin/payments/${dep1.data.paymentId}/approve`
+    );
+    assert.equal(approve1.status, 200);
+    assert.ok(approve1.data.credited > 0);
+    const approveAgain = await reqJson(baseUrl, adminJar, 'POST', `/api/admin/payments/${dep1.data.paymentId}/approve`);
+    assert.equal(approveAgain.status, 400);
+
+    const uAfterRes = await reqJson<{ user: { id: number; balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me');
+    assert.equal(Number(uAfterRes.data.user.balance), Number((balBefore + approve1.data.credited).toFixed(4)));
+
+    const ledgerHit = await db.queryOne<{ id: number; type: string; amount: number }>(
+      "SELECT id, type, amount FROM wallet_transactions WHERE user_id = ? AND reference_type = 'payment' AND reference_id = ?",
+      [uBeforeRes.data.user.id, dep1.data.paymentId]
+    );
+    assert.ok(ledgerHit);
+    assert.equal(ledgerHit.type, 'deposit');
+    const auditApprove = await db.queryOne<{ action: string }>(
+      "SELECT action FROM activity_logs WHERE action = 'payment_approved' ORDER BY id DESC LIMIT 1"
+    );
+    assert.equal(auditApprove?.action, 'payment_approved');
+
+    // Second deposit rejected with reason -> wallet untouched, audit log recorded
+    const dep2 = await reqJson<{ paymentId: number }>(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+      method_id: manualMethod.id,
+      amount: 15,
+      transaction_ref: 'UTR-REJECT-9902',
+    });
+    assert.equal(dep2.status, 201);
+    const rej2 = await reqJson(baseUrl, staffJar, 'POST', `/api/admin/payments/${dep2.data.paymentId}/reject`, {
+      reason: 'Statement reference not received',
+    });
+    assert.equal(rej2.status, 200);
+    const uAfterReject = await reqJson<{ user: { balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me');
+    assert.equal(Number(uAfterReject.data.user.balance), Number(uAfterRes.data.user.balance));
+
+    // Customer payment history reflects both completed and rejected records including payment_reference & failure_reason
+    const histRes = await reqJson<{
+      payments: Array<{ id: number; payment_reference: string; status: string; failure_reason: string; proof_image_data: string }>;
+    }>(baseUrl, custJar, 'GET', '/api/panel/funds/transactions');
+    assert.equal(histRes.status, 200);
+    const h1 = histRes.data.payments.find((p) => p.id === dep1.data.paymentId);
+    const h2 = histRes.data.payments.find((p) => p.id === dep2.data.paymentId);
+    assert.equal(h1?.status, 'completed');
+    assert.equal(h1?.proof_image_data, tinyPng);
+    assert.equal(h2?.status, 'rejected');
+    assert.equal(h2?.failure_reason, 'Statement reference not received');
+
+    // 2. Provider diagnostics + New Order filtering + Service Name Editing (individual, bulk, same-name, re-sync preservation)
+    const diagApiUrl = 'https://93.184.216.35/api/v2';
+    const remoteItems = [
+      {
+        service: '701',
+        name: 'Instagram Likes [Fast] Server',
+        category: 'Instagram Renamed Tests',
+        type: 'Default',
+        rate: '1.20',
+        min: '50',
+        max: '10000',
+        refill: true,
+        cancel: false,
+        dripfeed: false,
+        desc: 'High speed likes',
+      },
+      {
+        service: '702',
+        name: 'Instagram Likes [Fast] Server',
+        category: 'Instagram Renamed Tests',
+        type: 'Default',
+        rate: '1.50',
+        min: '100',
+        max: '20000',
+        refill: true,
+        cancel: true,
+        dripfeed: false,
+        desc: 'Same original name second tier',
+      },
+      {
+        service: '703',
+        name: 'TikTok Views [Fast]',
+        category: 'TikTok Renamed Tests',
+        type: 'Default',
+        rate: '0.80',
+        min: '100',
+        max: '50000',
+        refill: false,
+        cancel: false,
+        dripfeed: false,
+      },
+    ];
+
+    const origFetch = globalThis.fetch;
+    let shouldFailRemote = false;
+    let dispatchedServiceId = '';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === diagApiUrl) {
+        if (shouldFailRemote) {
+          return new Response(JSON.stringify({ error: 'Upstream timeout 504' }), {
+            status: 504,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+        const params = new URLSearchParams(bodyText);
+        const action = params.get('action');
+        if (action === 'balance') {
+          return new Response(JSON.stringify({ balance: '88.00', currency: 'USD' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'services') {
+          return new Response(JSON.stringify(remoteItems), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'add') {
+          dispatchedServiceId = params.get('service') || '';
+          return new Response(JSON.stringify({ order: '991122' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const provCreate = await reqJson<{ id: number; imported_services: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/providers',
+        {
+          name: 'Diag Provider One',
+          api_url: diagApiUrl,
+          api_key: 'super_secret_provider_key_hidden',
+          auto_import_new: true,
+          default_markup_pct: 25,
+        }
+      );
+      assert.equal(provCreate.status, 201);
+      const diagProvId = provCreate.data.id;
+      assert.equal(provCreate.data.imported_services, 3);
+
+      // Admin provider diagnostics expose counts, connection status, and never expose API keys
+      const provList = await reqJson<{
+        providers: Array<{
+          id: number;
+          fetched_count: number;
+          imported_count: number;
+          unavailable_count: number;
+          connection_status: string;
+          api_key_enc?: string;
+        }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/providers');
+      const diagProv = provList.data.providers.find((p) => p.id === diagProvId);
+      assert.ok(diagProv);
+      assert.equal(diagProv.fetched_count, 3);
+      assert.equal(diagProv.imported_count, 3);
+      assert.equal(diagProv.unavailable_count, 0);
+      assert.equal(diagProv.connection_status, 'connected');
+      assert.equal(diagProv.api_key_enc, undefined);
+      assert.ok(!JSON.stringify(provList.data).includes('super_secret_provider_key_hidden'));
+
+      // Individual rename + preview + restore on service 703
+      const svcListAdmin1 = await reqJson<{
+        services: Array<{ id: number; provider_id: number | null; provider_service_id: string | null; original_service_name: string; custom_service_name: string; name: string }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/services');
+      const s701 = svcListAdmin1.data.services.find((s) => s.provider_id === diagProvId && s.provider_service_id === '701')!;
+      const s702 = svcListAdmin1.data.services.find((s) => s.provider_id === diagProvId && s.provider_service_id === '702')!;
+      const s703 = svcListAdmin1.data.services.find((s) => s.provider_id === diagProvId && s.provider_service_id === '703')!;
+      assert.ok(s701 && s702 && s703);
+
+      const singleRename = await reqJson<{ name: string; original_service_name: string; custom_service_name: string }>(
+        baseUrl,
+        adminJar,
+        'PUT',
+        `/api/admin/services/${s703.id}/name`,
+        { custom_service_name: 'TikTok Views — Express Delivery' }
+      );
+      assert.equal(singleRename.status, 200);
+      assert.equal(singleRename.data.name, 'TikTok Views — Express Delivery');
+      assert.equal(singleRename.data.original_service_name, 'TikTok Views [Fast]');
+
+      // Same-name group keeps s701 and s702 together without merging/deleting
+      const sameGroupsRes = await reqJson<{
+        groups: Array<{ original_service_name: string; count: number; services: Array<{ id: number; provider_service_id: string }> }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/services/same-name-groups');
+      assert.equal(sameGroupsRes.status, 200);
+      const igGroup = sameGroupsRes.data.groups.find((g) => g.original_service_name === 'Instagram Likes [Fast] Server');
+      assert.ok(igGroup);
+      assert.equal(igGroup.count, 2);
+
+      // Bulk find_replace + prefix_suffix across s701 and s702
+      const bulkFindReplace = await reqJson<{ updated_count: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/services/bulk-rename',
+        {
+          service_ids: [s701.id, s702.id],
+          mode: 'find_replace',
+          find_text: '[Fast]',
+          replace_text: '[Premium]',
+        }
+      );
+      assert.equal(bulkFindReplace.status, 200);
+      assert.equal(bulkFindReplace.data.updated_count, 2);
+
+      const bulkPrefix = await reqJson<{ updated_count: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/services/bulk-rename',
+        {
+          service_ids: [s701.id, s702.id],
+          mode: 'prefix_suffix',
+          prefix: 'VIP ',
+          suffix: ' Guaranteed',
+        }
+      );
+      assert.equal(bulkPrefix.status, 200);
+
+      // Re-syncing provider updates original_service_name without overwriting custom_service_name
+      remoteItems[0].name = 'Instagram Likes [Upstream Updated Name]';
+      await syncSingleProvider(db, diagProvId, { syncOrders: false });
+
+      const panelCatalog1 = await reqJson<{
+        services: Array<{ id: number; name: string; rate_per_1000: number; min_qty: number; max_qty: number; provider_service_id?: string }>;
+        diagnostics: { active_count: number; hidden_unavailable_count: number; disconnected_providers_count: number };
+      }>(baseUrl, custJar, 'GET', '/api/panel/services');
+      assert.equal(panelCatalog1.status, 200);
+      const customerS701 = panelCatalog1.data.services.find((s) => s.id === s701.id);
+      assert.ok(customerS701);
+      assert.equal(customerS701.name, 'VIP Instagram Likes [Premium] Server Guaranteed');
+
+      // Placing an order on renamed service still routes to exact provider_service_id '701'
+      const orderOnRenamed = await reqJson<{ id: number }>(baseUrl, custJar, 'POST', '/api/panel/orders', {
+        service_id: s701.id,
+        link: 'https://instagram.com/p/renamed_routing_test',
+        quantity: 100,
+      });
+      assert.equal(orderOnRenamed.status, 201);
+      assert.equal(dispatchedServiceId, '701');
+
+      // Restore original name restores upstream original name
+      const restoreRes = await reqJson<{ name: string; custom_service_name: string }>(
+        baseUrl,
+        adminJar,
+        'PUT',
+        `/api/admin/services/${s701.id}/name`,
+        { restore_original: true }
+      );
+      assert.equal(restoreRes.status, 200);
+      assert.equal(restoreRes.data.name, 'Instagram Likes [Upstream Updated Name]');
+      assert.equal(restoreRes.data.custom_service_name, '');
+
+      // Simulate provider API error -> diagnostics updates last_sync_error & last_sync_error_at; New Order surfaces safe alert when provider disconnected
+      shouldFailRemote = true;
+      const failTest = await reqJson<{ error: string }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${diagProvId}/test`
+      );
+      assert.equal(failTest.status, 502);
+
+      const provAfterFail = await reqJson<{
+        providers: Array<{ id: number; connection_status: string; last_sync_error: string; last_sync_error_at: string | null }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/providers');
+      const failedProv = provAfterFail.data.providers.find((p) => p.id === diagProvId);
+      assert.equal(failedProv?.connection_status, 'error');
+      assert.ok(failedProv?.last_sync_error_at);
+
+      // Disconnect provider -> its services are hidden from New Order active catalog and diagnostic alert is returned safely
+      await reqJson(baseUrl, adminJar, 'PUT', `/api/admin/providers/${diagProvId}`, { status: 'inactive' });
+      const panelAfterDisconnect = await reqJson<{
+        services: Array<{ id: number }>;
+        diagnostics: { disconnected_providers_count: number; provider_alerts: Array<{ status: string }> };
+      }>(baseUrl, custJar, 'GET', '/api/panel/services');
+      assert.equal(panelAfterDisconnect.status, 200);
+      assert.equal(panelAfterDisconnect.data.services.find((s) => s.id === s701.id), undefined);
+      assert.ok(panelAfterDisconnect.data.diagnostics.disconnected_providers_count >= 1);
+      assert.ok(!JSON.stringify(panelAfterDisconnect.data).includes('super_secret_provider_key_hidden'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('verifies v7 catalog indexes, single-JOIN custom rates in panel & API v2, live catalog diagnostics, and auto-fix repair', async () => {
+    // 1. Verify v7 performance indexes exist
+    const idxRows = await db.query<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_services_active_category', 'idx_categories_active_secret', 'idx_provider_mappings_lookup')"
+    );
+    assert.equal(idxRows.length, 3);
+
+    // 2. Create a mock live provider returning INR balance + 2 services, then remove a mapping & clear detected_format to test diagnostics + auto-fix
+    const liveDiagUrl = 'https://93.184.216.36/api/v2';
+    const remoteCatalog = [
+      {
+        service: '901',
+        name: 'YouTube Watch Hours [Live Diag]',
+        category: 'YouTube Diag Category',
+        type: 'Default',
+        rate: '10.00',
+        min: '100',
+        max: '5000',
+        refill: true,
+        cancel: false,
+        dripfeed: false,
+      },
+      {
+        service: '902',
+        name: 'YouTube Subscribers [Unimported]',
+        category: 'YouTube Diag Category',
+        type: 'Default',
+        rate: '25.00',
+        min: '50',
+        max: '1000',
+        refill: false,
+        cancel: false,
+        dripfeed: false,
+      },
+    ];
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === liveDiagUrl) {
+        const params = new URLSearchParams(typeof init?.body === 'string' ? init.body : '');
+        const action = params.get('action');
+        if (action === 'balance') {
+          return new Response(JSON.stringify({ balance: '420.50', currency: 'EUR' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (action === 'services') {
+          return new Response(JSON.stringify(remoteCatalog), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      if (urlStr.includes('93.184.216.')) {
+        return new Response(JSON.stringify({ error: 'Mock provider offline in test 23' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const provCreate = await reqJson<{ id: number }>(baseUrl, adminJar, 'POST', '/api/admin/providers', {
+        name: 'Live Diag EUR Provider',
+        api_url: liveDiagUrl,
+        api_key: 'live_diag_secret_key_never_expose',
+        auto_import_new: false,
+        default_markup_pct: 20,
+      });
+      assert.equal(provCreate.status, 201);
+      const provId = provCreate.data.id;
+
+      // Import only service 901 so service 902 remains unimported remotely
+      const catRows = await db.query<{ id: number }>('SELECT id FROM categories WHERE is_active = 1 LIMIT 1');
+      const targetCatId = catRows[0].id;
+      const impRes = await reqJson<{ imported: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/providers/${provId}/import-services`,
+        {
+          target_category_id: targetCatId,
+          markup_pct: 20,
+          services: [remoteCatalog[0]],
+        }
+      );
+      assert.equal(impRes.status, 201);
+      assert.equal(impRes.data.imported, 1);
+
+      const svcRow = await db.queryOne<{ id: number }>(
+        "SELECT id FROM services WHERE provider_id = ? AND provider_service_id = '901'",
+        [provId]
+      );
+      assert.ok(svcRow);
+
+      // Assign custom rate for creator1 and verify single-JOIN override in both /api/panel/services and /api/v2
+      const diagCustJar = new CookieJar();
+      const diagCustLogin = await reqJson<{ user: { id: number } }>(baseUrl, diagCustJar, 'POST', '/api/auth/login', {
+        identifier: 'creator1',
+        password: 'UpdatedPass!2026',
+      });
+      assert.equal(diagCustLogin.status, 200);
+      const userIdForRate = diagCustLogin.data.user.id;
+
+      const keyGenRes = await reqJson<{ api_key: string }>(
+        baseUrl,
+        diagCustJar,
+        'POST',
+        '/api/panel/api-keys/generate',
+        {}
+      );
+      assert.equal(keyGenRes.status, 201);
+      const diagApiKey = keyGenRes.data.api_key;
+      assert.ok(diagApiKey);
+
+      await db.execute(
+        `INSERT INTO user_custom_rates (user_id, service_id, custom_rate) VALUES (?, ?, ?)
+         ON CONFLICT(user_id, service_id) DO UPDATE SET custom_rate = excluded.custom_rate`,
+        [userIdForRate, svcRow.id, 7.77]
+      );
+
+      const panelSvcRes = await reqJson<{
+        services: Array<{ id: number; rate_per_1000: number }>;
+        meta?: { query_ms: number; total_active: number };
+      }>(baseUrl, diagCustJar, 'GET', '/api/panel/services');
+      assert.equal(panelSvcRes.status, 200);
+      assert.ok(typeof panelSvcRes.data.meta?.query_ms === 'number');
+      const userSvc = panelSvcRes.data.services.find((s) => s.id === svcRow.id);
+      assert.equal(userSvc?.rate_per_1000, 7.77);
+
+      const apiV2Res = await reqJson<Array<{ service: number; rate: string }>>(
+        baseUrl,
+        null,
+        'POST',
+        '/api/v2',
+        { key: diagApiKey, action: 'services' }
+      );
+      assert.equal(apiV2Res.status, 200);
+      const v2Svc = apiV2Res.data.find((s) => s.service === svcRow.id);
+      assert.equal(Number(v2Svc?.rate), 7.77);
+
+      // Simulate missing provider_service_mappings + empty detected_format + EUR currency mismatch (panel default is INR)
+      await db.execute(
+        "DELETE FROM provider_service_mappings WHERE provider_id = ? AND provider_service_id = '901'",
+        [provId]
+      );
+      await db.execute("UPDATE providers SET detected_format = '', currency = 'EUR' WHERE id = ?", [provId]);
+
+      const diagRes = await reqJson<{
+        catalog_query_ms: number;
+        panel_currency: string;
+        summary: {
+          visible_in_new_order: number;
+          repairable: {
+            missing_mappings_count: number;
+            undetected_format_count: number;
+            currency_mismatch_count: number;
+          };
+        };
+        providers: Array<{
+          id: number;
+          currency_mismatch: boolean;
+          missing_mappings_count: number;
+          live_probe: {
+            checked: boolean;
+            reachable: boolean;
+            adapter: string;
+            currency: string | null;
+            remote_services_count: number | null;
+            unimported_count: number | null;
+          } | null;
+        }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/diagnostics/catalog?live=1&deep=1');
+      assert.equal(diagRes.status, 200);
+      assert.equal(diagRes.data.panel_currency, 'INR');
+      assert.ok(diagRes.data.catalog_query_ms >= 0);
+      assert.ok(diagRes.data.summary.visible_in_new_order >= 1);
+      assert.ok(diagRes.data.summary.repairable.missing_mappings_count >= 1);
+      assert.ok(diagRes.data.summary.repairable.undetected_format_count >= 1);
+      assert.ok(diagRes.data.summary.repairable.currency_mismatch_count >= 1);
+      assert.ok(!JSON.stringify(diagRes.data).includes('live_diag_secret_key_never_expose'));
+
+      const liveProv = diagRes.data.providers.find((p) => p.id === provId);
+      assert.ok(liveProv);
+      assert.equal(liveProv.currency_mismatch, true);
+      assert.equal(liveProv.missing_mappings_count, 1);
+      assert.equal(liveProv.live_probe?.checked, true);
+      assert.equal(liveProv.live_probe?.reachable, true);
+      assert.equal(liveProv.live_probe?.adapter, 'v2_form');
+      assert.equal(liveProv.live_probe?.currency, 'EUR');
+      assert.equal(liveProv.live_probe?.remote_services_count, 2);
+      assert.equal(liveProv.live_probe?.unimported_count, 1);
+
+      // Run auto-fix and verify missing mapping + detected_format were repaired
+      const fixRes = await reqJson<{
+        ok: boolean;
+        fixed_adapters: number;
+        created_mappings: number;
+      }>(baseUrl, adminJar, 'POST', '/api/admin/diagnostics/auto-fix', {
+        fix_mappings: true,
+        detect_adapters: true,
+        sync_stale: false,
+      });
+      assert.equal(fixRes.status, 200);
+      assert.equal(fixRes.data.ok, true);
+      assert.ok(fixRes.data.created_mappings >= 1);
+      assert.ok(fixRes.data.fixed_adapters >= 1);
+
+      const diagAfter = await reqJson<{
+        summary: {
+          repairable: {
+            missing_mappings_count: number;
+            undetected_format_count: number;
+          };
+        };
+      }>(baseUrl, adminJar, 'GET', '/api/admin/diagnostics/catalog?live=0');
+      assert.equal(diagAfter.status, 200);
+      assert.equal(diagAfter.data.summary.repairable.missing_mappings_count, 0);
+      assert.equal(diagAfter.data.summary.repairable.undetected_format_count, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('defaults storefront currency to INR, enforces Super Admin FX/currency RBAC, locks FX rates on pending deposits, and reverses completed payments cleanly', async () => {
+    // 1. Public bootstrap defaults to INR and exposes all 8 seeded currencies
+    const bootRes = await reqJson<{
+      site: { default_currency: string };
+      currencies: Array<{ code: string; is_default: number; deposit_enabled: number }>;
+    }>(baseUrl, null, 'GET', '/api/public/bootstrap');
+    assert.equal(bootRes.status, 200);
+    assert.equal(bootRes.data.site.default_currency, 'INR');
+    for (const reqCode of ['INR', 'USD', 'EUR', 'GBP', 'AED', 'BDT', 'PKR', 'NPR']) {
+      assert.ok(bootRes.data.currencies.some((c) => c.code === reqCode), `Missing seeded currency ${reqCode}`);
+    }
+    const defaultRow = bootRes.data.currencies.find((c) => c.code === 'INR');
+    assert.equal(defaultRow?.is_default, 1);
+
+    // 2. Non-superadmin staff with settings permission cannot modify currency/FX configuration (403)
+    const staffEmail = `fxstaff_${Date.now()}@example.com`;
+    const staffCreate = await reqJson(baseUrl, adminJar, 'POST', '/api/admin/users', {
+      username: 'fxstaff1',
+      email: staffEmail,
+      password: 'StaffPassword!123',
+      role: 'staff',
+      permissions: { settings: true },
+    });
+    assert.equal(staffCreate.status, 201);
+    const fxStaffJar = new CookieJar();
+    await reqJson(baseUrl, fxStaffJar, 'POST', '/api/auth/login', {
+      identifier: 'fxstaff1',
+      password: 'StaffPassword!123',
+    });
+
+    const staffSyncBlocked = await reqJson(baseUrl, fxStaffJar, 'POST', '/api/admin/currencies/sync-rates');
+    assert.equal(staffSyncBlocked.status, 403);
+    const staffAddCurBlocked = await reqJson(baseUrl, fxStaffJar, 'POST', '/api/admin/currencies', {
+      code: 'CAD',
+      symbol: 'C$',
+    });
+    assert.equal(staffAddCurBlocked.status, 403);
+
+    // 3. Super Admin syncs live exchange rates via ExchangeRate-API feed & applies FX margin on INR
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith('https://open.er-api.com/v6/latest/USD')) {
+        return new Response(
+          JSON.stringify({
+            result: 'success',
+            rates: { USD: 1, INR: 80, EUR: 0.9, GBP: 0.78, AED: 3.6725, BDT: 120, PKR: 278, NPR: 134 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    let inrId = 0;
+    try {
+      const syncRes = await reqJson<{ ok: boolean; updated_count: number; provider: string }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/currencies/sync-rates'
+      );
+      assert.equal(syncRes.status, 200);
+      assert.equal(syncRes.data.ok, true);
+      assert.ok(syncRes.data.updated_count >= 7);
+
+      const adminCurList = await reqJson<{
+        currencies: Array<{ id: number; code: string; auto_rate: number; rate_to_usd: number; min_deposit: number; max_deposit: number }>;
+      }>(baseUrl, adminJar, 'GET', '/api/admin/currencies');
+      assert.equal(adminCurList.status, 200);
+      const inrCur = adminCurList.data.currencies.find((c) => c.code === 'INR')!;
+      assert.ok(inrCur);
+      inrId = inrCur.id;
+      assert.equal(Number(inrCur.auto_rate), 80);
+
+      // Apply +5% margin -> 80 * 1.05 = 84 INR/USD and confirm min/max deposit validation bounds
+      const marginUpdate = await reqJson<{ ok: boolean; rate_to_usd: number }>(
+        baseUrl,
+        adminJar,
+        'PUT',
+        `/api/admin/currencies/${inrId}`,
+        { rate_mode: 'auto', margin_pct: 5, min_deposit: 100, max_deposit: 100000 }
+      );
+      assert.equal(marginUpdate.status, 200);
+      assert.equal(marginUpdate.data.rate_to_usd, 84);
+
+      // 4. Customer initiates an INR deposit at locked rate 84 -> USD = 840 / 84 = 10.00
+      const custJar = new CookieJar();
+      const custLogin = await reqJson(baseUrl, custJar, 'POST', '/api/auth/login', {
+        identifier: 'creator1',
+        password: 'UpdatedPass!2026',
+      });
+      assert.equal(custLogin.status, 200);
+
+      const methodsRes = await reqJson<{
+        methods: Array<{ id: number; name: string; is_automated: boolean; fee_pct: number; bonus_pct: number }>;
+        currencies: Array<{ code: string }>;
+      }>(baseUrl, custJar, 'GET', '/api/panel/funds/methods');
+      assert.equal(methodsRes.status, 200);
+      const manualMethod = methodsRes.data.methods.find((m) => !m.is_automated)!;
+      assert.ok(manualMethod);
+
+      // Below INR min_deposit (100) rejected with 400
+      const lowInr = await reqJson(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+        method_id: manualMethod.id,
+        amount: 50,
+        currency: 'INR',
+        transaction_ref: 'UTR-INR-LOW-1',
+      });
+      assert.equal(lowInr.status, 400);
+
+      // Gateway currency filter enforcement (EUR-only gateway rejects INR)
+      const eurOnlyGateway = await reqJson<{ id: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        '/api/admin/payment-methods',
+        {
+          name: 'SEPA Euro Bank',
+          type: 'manual_bank',
+          min_amount: 5,
+          max_amount: 5000,
+          supported_currencies: ['EUR'],
+          is_active: true,
+        }
+      );
+      assert.equal(eurOnlyGateway.status, 201);
+
+      const incompatibleInr = await reqJson(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+        method_id: eurOnlyGateway.data.id,
+        amount: 840,
+        currency: 'INR',
+        transaction_ref: 'UTR-INR-WRONG-GW',
+      });
+      assert.equal(incompatibleInr.status, 400);
+
+      // Valid EUR deposit on EUR-only gateway succeeds cleanly
+      const validEur = await reqJson<{
+        paymentId: number;
+        originalCurrency: string;
+        originalAmount: number;
+        exchangeRate: number;
+        convertedAmountUsd: number;
+      }>(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+        method_id: eurOnlyGateway.data.id,
+        amount: 45,
+        currency: 'EUR',
+        transaction_ref: 'SEPA-EUR-5501',
+      });
+      assert.equal(validEur.status, 201);
+      assert.equal(validEur.data.originalCurrency, 'EUR');
+      assert.equal(validEur.data.originalAmount, 45);
+      assert.equal(validEur.data.exchangeRate, 0.9);
+      assert.equal(validEur.data.convertedAmountUsd, 50);
+
+      // Valid INR deposit created at locked FX rate 84
+      const pendingInr = await reqJson<{
+        paymentId: number;
+        originalAmount: number;
+        originalCurrency: string;
+        exchangeRate: number;
+        convertedAmountUsd: number;
+        totalCredited: number;
+      }>(baseUrl, custJar, 'POST', '/api/panel/funds/deposit', {
+        method_id: manualMethod.id,
+        amount: 840,
+        currency: 'INR',
+        transaction_ref: 'UTR-INR-LOCK-840',
+      });
+      assert.equal(pendingInr.status, 201);
+      assert.equal(pendingInr.data.originalAmount, 840);
+      assert.equal(pendingInr.data.originalCurrency, 'INR');
+      assert.equal(pendingInr.data.exchangeRate, 84);
+      assert.equal(pendingInr.data.convertedAmountUsd, 10);
+
+      // 5. Super Admin changes INR rate to 100 AFTER customer submitted pending deposit -> locked rate 84 remains immutable!
+      const rateShift = await reqJson(baseUrl, adminJar, 'PUT', `/api/admin/currencies/${inrId}`, {
+        rate_mode: 'manual',
+        manual_rate: 100,
+        margin_pct: 0,
+      });
+      assert.equal(rateShift.status, 200);
+
+      const balBeforeApprove = (await reqJson<{ user: { balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me')).data.user.balance;
+      const approveInr = await reqJson<{ ok: boolean; credited: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/payments/${pendingInr.data.paymentId}/approve`
+      );
+      assert.equal(approveInr.status, 200);
+      assert.equal(approveInr.data.credited, pendingInr.data.totalCredited);
+
+      const balAfterApprove = (await reqJson<{ user: { balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me')).data.user.balance;
+      assert.equal(Number((balAfterApprove - balBeforeApprove).toFixed(4)), pendingInr.data.totalCredited);
+
+      // Verify wallet_transactions recorded original_amount=840, original_currency='INR', exchange_rate=84
+      const ledgerInr = await db.queryOne<{
+        original_amount: number;
+        original_currency: string;
+        exchange_rate: number;
+        settlement_currency: string;
+      }>(
+        "SELECT original_amount, original_currency, exchange_rate, settlement_currency FROM wallet_transactions WHERE reference_type = 'payment' AND reference_id = ? AND type = 'deposit'",
+        [pendingInr.data.paymentId]
+      );
+      assert.equal(Number(ledgerInr?.original_amount), 840);
+      assert.equal(ledgerInr?.original_currency, 'INR');
+      assert.equal(Number(ledgerInr?.exchange_rate), 84);
+      assert.equal(ledgerInr?.settlement_currency, 'USD');
+
+      // 6. Completed payment reversal debits exact credited USD and logs reversal entry
+      const reverseRes = await reqJson<{ ok: boolean; debited: number }>(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/payments/${pendingInr.data.paymentId}/refund`,
+        { reason: 'Customer bank transfer reversed' }
+      );
+      assert.equal(reverseRes.status, 200);
+      assert.equal(reverseRes.data.ok, true);
+      assert.equal(reverseRes.data.debited, pendingInr.data.totalCredited);
+
+      const balAfterReverse = (await reqJson<{ user: { balance: number } }>(baseUrl, custJar, 'GET', '/api/auth/me')).data.user.balance;
+      assert.equal(Number(balAfterReverse.toFixed(4)), Number(balBeforeApprove.toFixed(4)));
+
+      // Double reversal rejected cleanly with 400
+      const doubleReverse = await reqJson(
+        baseUrl,
+        adminJar,
+        'POST',
+        `/api/admin/payments/${pendingInr.data.paymentId}/refund`,
+        { reason: 'Duplicate check' }
+      );
+      assert.equal(doubleReverse.status, 400);
+
+      // 7. Re-login verifies persistence across fresh session cookies
+      const freshCustJar = new CookieJar();
+      const freshLogin = await reqJson(baseUrl, freshCustJar, 'POST', '/api/auth/login', {
+        identifier: 'creator1',
+        password: 'UpdatedPass!2026',
+      });
+      assert.equal(freshLogin.status, 200);
+      const persistedTx = await reqJson<{
+        payments: Array<{ id: number; status: string; failure_reason: string; original_currency: string; original_amount: number; exchange_rate: number }>;
+        walletTransactions: Array<{ type: string; reference_type: string; original_currency: string }>;
+      }>(baseUrl, freshCustJar, 'GET', '/api/panel/funds/transactions');
+      assert.equal(persistedTx.status, 200);
+      const reversedRow = persistedTx.data.payments.find((p) => p.id === pendingInr.data.paymentId);
+      assert.equal(reversedRow?.status, 'rejected');
+      assert.ok(reversedRow?.failure_reason?.startsWith('Reversed: '));
+      assert.equal(reversedRow?.original_currency, 'INR');
+      assert.equal(Number(reversedRow?.original_amount), 840);
+      assert.equal(Number(reversedRow?.exchange_rate), 84);
+      assert.ok(
+        persistedTx.data.walletTransactions.some(
+          (t) => t.type === 'admin_debit' && t.reference_type === 'payment_reversal'
+        )
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+
+
 
 

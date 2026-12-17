@@ -3,11 +3,13 @@ import { getClientIp } from '../middleware/auth.js';
 import { parsePositiveIntId } from '../utils/validation.js';
 import {
   creditPendingPayment,
+  markPaymentFailed,
   parseGatewayConfig,
   verifyHmacSha256Signature,
   verifyStripeWebhookSignature,
   type PaymentMethodRow,
 } from '../services/paymentGatewayService.js';
+import { toMinorUnits } from '../services/currencyService.js';
 
 export const webhooksRouter = Router();
 
@@ -55,22 +57,56 @@ webhooksRouter.post('/stripe/:methodId', async (req, res) => {
       const metaPaymentId = parsePositiveIntId(meta.payment_id);
 
       const payment = sessionId
-        ? await req.db.queryOne<{ id: number; user_id: number; amount: number }>(
-            'SELECT id, user_id, amount FROM payments WHERE gateway_session_id = ? OR id = ?',
+        ? await req.db.queryOne<{
+            id: number;
+            user_id: number;
+            amount: number;
+            original_amount: number | null;
+            original_currency: string | null;
+          }>(
+            'SELECT id, user_id, amount, original_amount, original_currency FROM payments WHERE gateway_session_id = ? OR id = ?',
             [sessionId, metaPaymentId || 0]
           )
         : null;
 
-      if (payment && Number(session.amount_total) === Math.round(Number(payment.amount) * 100)) {
-        await creditPendingPayment(req.db, payment.id, {
-          actorUserId: payment.user_id,
-          ipAddress: getClientIp(req),
-          actionName: 'stripe_webhook_credited',
-          transactionRef: String(session.payment_intent || sessionId),
-          gatewayPayload: JSON.stringify({ event: event.type, sessionId }),
-          note: `Stripe webhook credited payment #${payment.id}`,
-        });
+      if (payment) {
+        const expectedMinor = toMinorUnits(
+          Number(payment.original_amount ?? payment.amount),
+          payment.original_currency || 'USD'
+        );
+        if (Number(session.amount_total) === expectedMinor) {
+          await creditPendingPayment(req.db, payment.id, {
+            actorUserId: payment.user_id,
+            ipAddress: getClientIp(req),
+            actionName: 'stripe_webhook_credited',
+            transactionRef: String(session.payment_intent || sessionId),
+            gatewayPayload: JSON.stringify({ event: event.type, sessionId }),
+            note: `Stripe webhook credited payment #${payment.id}`,
+          });
+        }
       }
+    }
+  } else if (
+    event.type === 'checkout.session.expired' ||
+    event.type === 'checkout.session.async_payment_failed'
+  ) {
+    const session = event.data?.object || {};
+    const sessionId = String(session.id || '').trim();
+    const meta = (session.metadata || {}) as Record<string, unknown>;
+    const metaPaymentId = parsePositiveIntId(meta.payment_id);
+    const payment = sessionId
+      ? await req.db.queryOne<{ id: number }>(
+          'SELECT id FROM payments WHERE gateway_session_id = ? OR id = ?',
+          [sessionId, metaPaymentId || 0]
+        )
+      : null;
+    if (payment) {
+      await markPaymentFailed(
+        req.db,
+        payment.id,
+        `Stripe event: ${event.type}`,
+        JSON.stringify({ event: event.type, sessionId })
+      );
     }
   }
 
@@ -136,6 +172,24 @@ webhooksRouter.post('/razorpay/:methodId', async (req, res) => {
         });
       }
     }
+  } else if (event.event === 'payment.failed') {
+    const payEntity = event.payload?.payment?.entity || {};
+    const ordEntity = event.payload?.order?.entity || {};
+    const orderId = String(payEntity.order_id || ordEntity.id || '').trim();
+    if (orderId) {
+      const payment = await req.db.queryOne<{ id: number }>(
+        'SELECT id FROM payments WHERE gateway_session_id = ?',
+        [orderId]
+      );
+      if (payment) {
+        await markPaymentFailed(
+          req.db,
+          payment.id,
+          String(payEntity.error_description || 'Razorpay payment failed'),
+          JSON.stringify({ event: event.event, orderId })
+        );
+      }
+    }
   }
 
   res.json({ received: true });
@@ -195,6 +249,23 @@ webhooksRouter.post('/coinbase/:methodId', async (req, res) => {
         gatewayPayload: JSON.stringify({ event: eventType, code }),
         note: `Coinbase Commerce webhook credited payment #${payment.id}`,
       });
+    }
+  } else if (eventType === 'charge:failed' || eventType === 'charge:expired') {
+    const charge = body.event?.data || {};
+    const code = String(charge.code || charge.id || '').trim();
+    const meta = (charge.metadata || {}) as Record<string, unknown>;
+    const metaPaymentId = parsePositiveIntId(meta.payment_id);
+    const payment = await req.db.queryOne<{ id: number }>(
+      'SELECT id FROM payments WHERE gateway_session_id = ? OR id = ?',
+      [code, metaPaymentId || 0]
+    );
+    if (payment) {
+      await markPaymentFailed(
+        req.db,
+        payment.id,
+        `Coinbase Commerce event: ${eventType}`,
+        JSON.stringify({ event: eventType, code })
+      );
     }
   }
 

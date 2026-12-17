@@ -120,7 +120,11 @@ export async function syncSingleProvider(
     const apiKey = decryptSecret(p.api_key_enc);
     if (!apiKey) {
       const msg = 'Provider API key could not be decrypted. Re-save the API key.';
-      await db.execute('UPDATE providers SET last_sync_error = ? WHERE id = ?', [msg, providerId]);
+      await db.execute('UPDATE providers SET last_sync_error = ?, last_sync_error_at = ? WHERE id = ?', [
+        msg,
+        nowSqlStr(),
+        providerId,
+      ]);
       throw new Error(msg);
     }
 
@@ -159,6 +163,8 @@ export async function syncSingleProvider(
         id: number;
         provider_service_id: string;
         name: string;
+        original_service_name: string;
+        custom_service_name: string;
         description: string;
         sync_price: number;
         markup_pct: number;
@@ -168,8 +174,9 @@ export async function syncSingleProvider(
         rate_per_1000: number;
         is_active: number;
       }>(
-        `SELECT id, provider_service_id, name, description, sync_price, markup_pct,
-                margin_type, fixed_margin, custom_price_locked, rate_per_1000, is_active
+        `SELECT id, provider_service_id, name, original_service_name, custom_service_name,
+                description, sync_price, markup_pct, margin_type, fixed_margin,
+                custom_price_locked, rate_per_1000, is_active
          FROM services
          WHERE provider_id = ? AND provider_service_id IS NOT NULL`,
         [providerId]
@@ -218,13 +225,20 @@ export async function syncSingleProvider(
             })
           : Number(local.rate_per_1000);
 
-        const nextName = syncDetails ? remote.name : local.name;
+        const hasCustomName = Boolean(local.custom_service_name && local.custom_service_name.trim());
+        const nextOriginalName = syncDetails
+          ? remote.name
+          : local.original_service_name || local.name;
+        const nextDisplayName = hasCustomName
+          ? local.custom_service_name.trim()
+          : nextOriginalName;
         const nextDesc =
           syncDetails && remote.description ? remote.description : local.description;
 
         await tx.execute(
           `UPDATE services SET
              name = ?,
+             original_service_name = ?,
              description = ?,
              package_type = ?,
              provider_rate = ?,
@@ -238,7 +252,8 @@ export async function syncSingleProvider(
              is_active = 1
            WHERE id = ?`,
           [
-            nextName,
+            nextDisplayName,
+            nextOriginalName,
             nextDesc,
             remote.type,
             remote.rate,
@@ -306,15 +321,16 @@ export async function syncSingleProvider(
 
           const insSvc = await tx.execute(
             `INSERT INTO services (
-              category_id, provider_id, provider_service_id, name, description, package_type,
-              rate_per_1000, provider_rate, min_qty, max_qty, dripfeed_enabled, refill_enabled,
-              cancel_enabled, speed_badge, is_featured, sort_order, is_active, sync_price, markup_pct,
-              margin_type, fixed_margin, custom_price_locked
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, 1, ?, 'percentage', 0, 0)`,
+              category_id, provider_id, provider_service_id, name, original_service_name, custom_service_name,
+              description, package_type, rate_per_1000, provider_rate, min_qty, max_qty,
+              dripfeed_enabled, refill_enabled, cancel_enabled, speed_badge, is_featured,
+              sort_order, is_active, sync_price, markup_pct, margin_type, fixed_margin, custom_price_locked
+            ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Fast', 0, 0, 1, 1, ?, 'percentage', 0, 0)`,
             [
               categoryId,
               providerId,
               remote.service,
+              remote.name,
               remote.name,
               remote.description || '',
               remote.type,
@@ -342,15 +358,24 @@ export async function syncSingleProvider(
         }
       }
 
+      const unavailableRow = await tx.queryOne<{ c: number | string }>(
+        'SELECT COUNT(*) as c FROM provider_service_mappings WHERE provider_id = ? AND is_available = 0',
+        [providerId]
+      );
+      const unavailableCount = Number(unavailableRow?.c || 0);
+
       await tx.execute(
         `UPDATE providers SET
            balance = ?,
            currency = ?,
            last_sync_at = ?,
            last_service_sync_at = ?,
-           last_sync_error = ''
+           last_fetched_count = ?,
+           unavailable_service_count = ?,
+           last_sync_error = '',
+           last_sync_error_at = NULL
          WHERE id = ?`,
-        [nextBalance, nextCurrency, now, now, providerId]
+        [nextBalance, nextCurrency, now, now, remoteList.length, unavailableCount, providerId]
       );
 
       return {
@@ -399,8 +424,9 @@ export async function syncSingleProvider(
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Service sync failed.';
     await db
-      .execute('UPDATE providers SET last_sync_error = ? WHERE id = ?', [
+      .execute('UPDATE providers SET last_sync_error = ?, last_sync_error_at = ? WHERE id = ?', [
         errMsg.slice(0, 400),
+        nowSqlStr(),
         providerId,
       ])
       .catch(() => {});
