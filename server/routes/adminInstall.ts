@@ -171,11 +171,11 @@ adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
       const insertRes = await tx.execute(
         `INSERT INTO users (
           username, email, password_hash, first_name, last_name, role, permissions_json,
-          status, balance, api_key, currency_code, referral_code, email_verified, last_login_at, last_login_ip
-        ) VALUES (?, ?, ?, ?, ?, 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1, ?, ?)`,
+          status, balance, api_key, currency_code, referral_code, email_verified, last_login_at, last_login_ip, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'superadmin', '{"all":true}', 'active', 0, ?, 'USD', ?, 1, ?, ?, ?)`,
         [
           username,
-          email,
+          email.trim().toLowerCase(),
           hashPassword(password),
           first_name,
           last_name,
@@ -183,6 +183,7 @@ adminInstallRouter.post('/complete', installLimiter, async (req, res) => {
           generateReferralCode(username),
           now,
           ip,
+          now,
         ]
       );
       const id = insertRes.lastInsertRowid;

@@ -347,7 +347,26 @@ CREATE INDEX IF NOT EXISTS idx_guard_created ON guard_logs(created_at);
 
 -- Migration v2–v5 idempotent column & table additions for full StarProSMM API V2 & auto-sync parity
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS supabase_uid TEXT;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS updated_at TEXT;
+UPDATE public.users SET updated_at = created_at WHERE COALESCE(updated_at, '') = '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase_uid ON public.users(supabase_uid) WHERE supabase_uid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_users_phone ON public.users(phone) WHERE phone != '';
+CREATE INDEX IF NOT EXISTS idx_users_created_at ON public.users(created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS decimal_places INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS symbol_position TEXT NOT NULL DEFAULT 'prefix';
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS rate_mode TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS auto_rate DOUBLE PRECISION NOT NULL DEFAULT 1;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS manual_rate DOUBLE PRECISION NOT NULL DEFAULT 1;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS margin_pct DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS min_deposit DOUBLE PRECISION NOT NULL DEFAULT 1;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS max_deposit DOUBLE PRECISION NOT NULL DEFAULT 100000;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS deposit_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE currencies ADD COLUMN IF NOT EXISTS rate_updated_at TEXT;
+
+ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS supported_currencies TEXT NOT NULL DEFAULT '';
 
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS refunded_amount DOUBLE PRECISION NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS dispatch_state TEXT NOT NULL DEFAULT 'not_needed';
@@ -376,6 +395,8 @@ ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_price_locked INTEGER NOT NU
 ALTER TABLE services ADD COLUMN IF NOT EXISTS original_service_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE services ADD COLUMN IF NOT EXISTS custom_service_name TEXT NOT NULL DEFAULT '';
 UPDATE services SET original_service_name = name WHERE COALESCE(original_service_name, '') = '';
+CREATE INDEX IF NOT EXISTS idx_services_active_category ON services(is_active, category_id, sort_order, id);
+CREATE INDEX IF NOT EXISTS idx_categories_active_secret ON categories(is_active, is_secret, sort_order, id);
 
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_type TEXT NOT NULL DEFAULT 'manual';
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_session_id TEXT NOT NULL DEFAULT '';
@@ -383,6 +404,11 @@ ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payload TEXT NOT NULL DEFA
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_reference TEXT NOT NULL DEFAULT '';
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS proof_image_data TEXT NOT NULL DEFAULT '';
 ALTER TABLE payments ADD COLUMN IF NOT EXISTS failure_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS original_amount DOUBLE PRECISION;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS original_currency TEXT NOT NULL DEFAULT 'USD';
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS converted_amount DOUBLE PRECISION;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS settlement_currency TEXT NOT NULL DEFAULT 'USD';
 DO $$
 DECLARE
   c RECORD;
@@ -473,6 +499,10 @@ CREATE TABLE IF NOT EXISTS wallet_transactions (
   reference_type TEXT NOT NULL DEFAULT '',
   reference_id INTEGER,
   note TEXT NOT NULL DEFAULT '',
+  original_amount DOUBLE PRECISION,
+  original_currency TEXT NOT NULL DEFAULT 'USD',
+  exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1,
+  settlement_currency TEXT NOT NULL DEFAULT 'USD',
   created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 );
 
@@ -480,6 +510,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_api_logs_user ON api_request_logs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_api_idempotency_exp ON api_idempotency_keys(expires_at);
 CREATE INDEX IF NOT EXISTS idx_provider_mappings_svc ON provider_service_mappings(service_id);
+CREATE INDEX IF NOT EXISTS idx_provider_mappings_lookup ON provider_service_mappings(provider_id, provider_service_id, is_available);
 CREATE INDEX IF NOT EXISTS idx_wallet_tx_user ON wallet_transactions(user_id, created_at);
 
 -- Supabase Auth linked profiles table with Row Level Security (RLS) and auto-sync trigger
@@ -604,7 +635,10 @@ VALUES
   (3, 'add_orders_refunded_amount', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
   (4, 'add_payment_gateway_and_provider_autosync', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
   (5, 'api_v2_enterprise_system', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
-  (6, 'add_funds_catalog_diagnostics_and_service_renaming', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  (6, 'add_funds_catalog_diagnostics_and_service_renaming', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (7, 'v7_catalog_performance_indexes', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (8, 'multi_currency_add_funds_and_fx_ledger', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+  (9, 'permanent_user_persistence_hardening', TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

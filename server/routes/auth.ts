@@ -13,6 +13,7 @@ import {
   generateReferralCode,
   generateToken,
   hashPassword,
+  needsPasswordRehash,
   sha256,
   signSessionId,
   verifyPassword,
@@ -40,6 +41,12 @@ const authLimiter = rateLimit({
   skip: () => process.env.NODE_ENV === 'test' || config.nodeEnv === 'test',
   message: { error: 'Too many authentication attempts. Please try again later.' },
 });
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const code = (err as { code?: string })?.code;
+  return code === '23505' || /unique constraint|duplicate key/i.test(msg);
+}
 
 function getCookieOptions(req: Request, httpOnly: boolean) {
   const isHttps =
@@ -116,15 +123,9 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
     return;
   }
 
-  const { username, email, password, first_name, last_name, phone, referral_code } = parsed.data;
-  const exists = await req.db.queryOne(
-    'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
-    [username, email]
-  );
-  if (exists) {
-    res.status(409).json({ error: 'An account with that username or email already exists.' });
-    return;
-  }
+  const username = parsed.data.username.trim();
+  const email = parsed.data.email.trim().toLowerCase();
+  const { password, first_name, last_name, phone, referral_code } = parsed.data;
 
   let referrerId: number | null = null;
   if (referral_code && settings.referral_enabled !== '0') {
@@ -142,37 +143,60 @@ authRouter.post('/signup', authLimiter, async (req, res) => {
   const defaultCurrency = settings.default_currency || 'INR';
   const emailVerified = settings.email_verification_required === '1' ? 0 : 1;
   const userReferralCode = generateReferralCode(username);
+  const passwordHash = hashPassword(password);
 
-  const { userId, initialApiKey, initialKeyPrefix } = await req.db.transaction(async (tx) => {
-    const tempKeyMarker = `pending:${generateApiKey()}`;
-    const insertRes = await tx.execute(
-      `INSERT INTO users (
-        username, email, password_hash, first_name, last_name, phone, role, permissions_json,
-        status, balance, api_key, currency_code, referral_code, referred_by, email_verified,
-        supabase_uid, last_login_at, last_login_ip
-      ) VALUES (?, ?, ?, ?, ?, ?, 'user', '{}', 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        username,
-        email,
-        hashPassword(password),
-        first_name,
-        last_name,
-        phone,
-        tempKeyMarker,
-        defaultCurrency,
-        userReferralCode,
-        referrerId,
-        emailVerified,
-        null,
-        now,
-        ip,
-      ]
-    );
-    const id = insertRes.lastInsertRowid;
-    const issued = await issueUserApiKey(tx, id, 'Default Key');
-    await logActivity(tx, id, 'signup', `Registered user ${username}`, ip);
-    return { userId: id, initialApiKey: issued.apiKey, initialKeyPrefix: issued.prefix };
-  });
+  let createdUser: { userId: number; initialApiKey: string; initialKeyPrefix: string };
+  try {
+    createdUser = await req.db.transaction(async (tx) => {
+      const exists = await tx.queryOne<{ id: number }>(
+        'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
+        [username, email]
+      );
+      if (exists) {
+        const dupErr = new Error('An account with that username or email already exists.');
+        (dupErr as { status?: number }).status = 409;
+        throw dupErr;
+      }
+
+      const tempKeyMarker = `pending:${generateApiKey()}`;
+      const insertRes = await tx.execute(
+        `INSERT INTO users (
+          username, email, password_hash, first_name, last_name, phone, role, permissions_json,
+          status, balance, api_key, currency_code, referral_code, referred_by, email_verified,
+          supabase_uid, last_login_at, last_login_ip, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'user', '{}', 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          username,
+          email,
+          passwordHash,
+          first_name,
+          last_name,
+          phone,
+          tempKeyMarker,
+          defaultCurrency,
+          userReferralCode,
+          referrerId,
+          emailVerified,
+          null,
+          now,
+          ip,
+          now,
+        ]
+      );
+      const id = insertRes.lastInsertRowid;
+      const issued = await issueUserApiKey(tx, id, 'Default Key');
+      await logActivity(tx, id, 'signup', `Registered user ${username}`, ip);
+      return { userId: id, initialApiKey: issued.apiKey, initialKeyPrefix: issued.prefix };
+    });
+  } catch (err) {
+    if ((err as { status?: number }).status === 409 || isUniqueConstraintError(err)) {
+      res.status(409).json({ error: 'An account with that username or email already exists.' });
+      return;
+    }
+    throw err;
+  }
+
+  const { userId, initialApiKey, initialKeyPrefix } = createdUser;
 
   const supabaseSync = await syncSignupToSupabase(req.db, {
     email,
@@ -215,7 +239,8 @@ authRouter.post('/login', authLimiter, async (req, res) => {
     return;
   }
 
-  const { identifier, password } = parsed.data;
+  const identifier = parsed.data.identifier.trim();
+  const { password } = parsed.data;
   const ip = getClientIp(req);
 
   const row = await req.db.queryOne<DbUserRow>(
@@ -247,9 +272,12 @@ authRouter.post('/login', authLimiter, async (req, res) => {
     linkedUid = await linkSupabaseOnLogin(row.email, password);
   }
 
+  const upgradedHash = needsPasswordRehash(row.password_hash) ? hashPassword(password) : null;
+  const now = nowSqlStr();
+
   await req.db.execute(
-    'UPDATE users SET last_login_at = ?, last_login_ip = ?, supabase_uid = COALESCE(supabase_uid, ?) WHERE id = ?',
-    [nowSqlStr(), ip, linkedUid, row.id]
+    'UPDATE users SET last_login_at = ?, last_login_ip = ?, supabase_uid = COALESCE(supabase_uid, ?), password_hash = COALESCE(?, password_hash), updated_at = ? WHERE id = ?',
+    [now, ip, linkedUid, upgradedHash, now, row.id]
   );
 
   await logActivity(req.db, row.id, 'login', `Signed in as ${row.username} (${row.role})`, ip);
@@ -408,13 +436,17 @@ authRouter.post('/supabase-session', authLimiter, async (req, res) => {
 
   if (!userRow && claims.email) {
     const emailMatch = await req.db.queryOne<DbUserRow>(
-      "SELECT * FROM users WHERE LOWER(email) = LOWER(?) AND role = 'user'",
+      'SELECT * FROM users WHERE LOWER(email) = LOWER(?)',
       [claims.email]
     );
     if (emailMatch) {
+      if (emailMatch.role !== 'user') {
+        res.status(403).json({ error: 'Administrator accounts must sign in with their panel password.' });
+        return;
+      }
       await req.db.execute(
-        'UPDATE users SET supabase_uid = COALESCE(supabase_uid, ?), last_login_at = ?, last_login_ip = ? WHERE id = ?',
-        [claims.sub, now, ip, emailMatch.id]
+        'UPDATE users SET supabase_uid = COALESCE(supabase_uid, ?), last_login_at = ?, last_login_ip = ?, updated_at = ? WHERE id = ?',
+        [claims.sub, now, ip, now, emailMatch.id]
       );
       userRow = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [emailMatch.id]))!;
     }
@@ -452,11 +484,11 @@ authRouter.post('/supabase-session', authLimiter, async (req, res) => {
         `INSERT INTO users (
           username, email, password_hash, first_name, last_name, phone, role, permissions_json,
           status, balance, api_key, currency_code, referral_code, referred_by, email_verified,
-          supabase_uid, last_login_at, last_login_ip
-        ) VALUES (?, ?, ?, '', '', '', 'user', '{}', 'active', 0, ?, ?, ?, NULL, 1, ?, ?, ?)`,
+          supabase_uid, last_login_at, last_login_ip, updated_at
+        ) VALUES (?, ?, ?, '', '', '', 'user', '{}', 'active', 0, ?, ?, ?, NULL, 1, ?, ?, ?, ?)`,
         [
           candidateUsername,
-          claims.email!,
+          claims.email!.trim().toLowerCase(),
           hashPassword(generateToken(32)),
           `pending:${generateApiKey()}`,
           defaultCurrency,
@@ -464,6 +496,7 @@ authRouter.post('/supabase-session', authLimiter, async (req, res) => {
           claims.sub,
           now,
           ip,
+          now,
         ]
       );
       await issueUserApiKey(tx, ins.lastInsertRowid, 'Default Key');
@@ -477,9 +510,10 @@ authRouter.post('/supabase-session', authLimiter, async (req, res) => {
       res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
       return;
     }
-    await req.db.execute('UPDATE users SET last_login_at = ?, last_login_ip = ? WHERE id = ?', [
+    await req.db.execute('UPDATE users SET last_login_at = ?, last_login_ip = ?, updated_at = ? WHERE id = ?', [
       now,
       ip,
+      now,
       userRow.id,
     ]);
     await logActivity(req.db, userRow.id, 'supabase_login', 'Signed in via Supabase Auth', ip);

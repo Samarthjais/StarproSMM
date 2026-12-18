@@ -1208,13 +1208,15 @@ panelRouter.put('/account', async (req, res) => {
      SET first_name = COALESCE(?, first_name),
          last_name = COALESCE(?, last_name),
          phone = COALESCE(?, phone),
-         currency_code = COALESCE(?, currency_code)
+         currency_code = COALESCE(?, currency_code),
+         updated_at = ?
      WHERE id = ?`,
     [
       d.first_name ?? null,
       d.last_name ?? null,
       d.phone ?? null,
       d.currency_code ? d.currency_code.toUpperCase() : null,
+      nowSqlStr(),
       req.user!.id,
     ]
   );
@@ -1247,6 +1249,28 @@ panelRouter.put('/account', async (req, res) => {
   }
 
   res.json({ ok: true });
+});
+
+panelRouter.put('/account/preferences', async (req, res) => {
+  const code = String(req.body?.currency_code || '').trim().toUpperCase();
+  if (!code || code.length < 3 || code.length > 6) {
+    res.status(400).json({ error: 'Invalid currency code.' });
+    return;
+  }
+  const activeCurrency = await req.db.queryOne<{ code: string }>(
+    'SELECT code FROM currencies WHERE code = ? AND is_active = 1',
+    [code]
+  );
+  if (!activeCurrency) {
+    res.status(400).json({ error: 'Selected currency is not active.' });
+    return;
+  }
+  await req.db.execute('UPDATE users SET currency_code = ?, updated_at = ? WHERE id = ?', [
+    activeCurrency.code,
+    nowSqlStr(),
+    req.user!.id,
+  ]);
+  res.json({ ok: true, currency_code: activeCurrency.code });
 });
 
 panelRouter.get('/api-keys', async (req, res) => {

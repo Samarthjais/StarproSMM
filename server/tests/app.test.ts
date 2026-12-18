@@ -14,11 +14,12 @@ import { runMigrations } from '../db/migrations.js';
 import { seedDatabase } from '../db/seed.js';
 import { createApp, isAllowedOrigin } from '../app.js';
 import { config } from '../config.js';
-import { sha256 } from '../utils/crypto.js';
+import { sha256, verifyPassword } from '../utils/crypto.js';
 import {
   DEFAULT_SUPABASE_POOLER,
   resolvePostgresConfig,
   sanitizePgError,
+  shouldRequirePersistentPostgres,
 } from '../db/client.js';
 import {
   assertResolvedSafeProviderUrl,
@@ -2294,12 +2295,12 @@ describe('StarproSMM Full Integration Suite', () => {
       }>(baseUrl, adminJar, 'POST', '/api/admin/database/verify');
       assert.equal(verifyRes.status, 200);
       assert.equal(verifyRes.data.ok, true);
-      assert.equal(verifyRes.data.expected_migration_version, 8);
+      assert.equal(verifyRes.data.expected_migration_version, 9);
       assert.equal(verifyRes.data.missing_tables.length, 0);
       assert.ok(verifyRes.data.present_tables.includes('api_keys'));
       assert.ok(verifyRes.data.present_tables.includes('provider_service_mappings'));
       assert.ok(verifyRes.data.present_tables.includes('wallet_transactions'));
-      assert.ok(verifyRes.data.applied_migrations.some((m) => m.version === 8));
+      assert.ok(verifyRes.data.applied_migrations.some((m) => m.version === 9));
 
       const reportsRes = await reqJson<{
         database: {
@@ -3311,7 +3312,415 @@ describe('StarproSMM Full Integration Suite', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('uses bcrypt password hashes, migrates legacy scrypt hashes transparently on login, enforces 409 duplicates, and syncs user currency preferences', async () => {
+    // 1. New signup uses bcrypt ($2a$/$2b$) and persists permanent ID across logout/relogin
+    const jarA = new CookieJar();
+    const regRes = await reqJson<{ user: { id: number; email: string; currency_code: string } }>(
+      baseUrl,
+      jarA,
+      'POST',
+      '/api/auth/signup',
+      {
+        username: 'bcrypt_customer',
+        email: 'Bcrypt.Customer@Example.com',
+        phone: '+91-9876501234',
+        password: 'PermanentPass!2026',
+      }
+    );
+    assert.equal(regRes.status, 201);
+    const permanentId = regRes.data.user.id;
+    assert.equal(regRes.data.user.email, 'bcrypt.customer@example.com');
+
+    const storedHashRow = await db.queryOne<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = ?',
+      [permanentId]
+    );
+    assert.ok(storedHashRow?.password_hash.startsWith('$2'));
+
+    // Duplicate email (case-insensitive) and duplicate username both return 409 without touching existing record
+    const dupEmail = await reqJson(baseUrl, new CookieJar(), 'POST', '/api/auth/signup', {
+      username: 'different_user_xyz',
+      email: 'bcrypt.customer@example.com',
+      password: 'AnotherPass!123',
+    });
+    assert.equal(dupEmail.status, 409);
+
+    const dupUsername = await reqJson(baseUrl, new CookieJar(), 'POST', '/api/auth/signup', {
+      username: 'BCRYPT_CUSTOMER',
+      email: 'unique_email_xyz@example.com',
+      password: 'AnotherPass!123',
+    });
+    assert.equal(dupUsername.status, 409);
+
+    // Update currency preference via /api/panel/account/preferences & verify persistence on fresh login
+    const prefRes = await reqJson<{ currency_code: string }>(
+      baseUrl,
+      jarA,
+      'PUT',
+      '/api/panel/account/preferences',
+      { currency_code: 'USD' }
+    );
+    assert.equal(prefRes.status, 200);
+    assert.equal(prefRes.data.currency_code, 'USD');
+
+    // Simulate logout + cross-device login with fresh CookieJar
+    await reqJson(baseUrl, jarA, 'POST', '/api/auth/logout');
+    const crossDeviceJar = new CookieJar();
+    const relogin = await reqJson<{ user: { id: number; currency_code: string; phone: string } }>(
+      baseUrl,
+      crossDeviceJar,
+      'POST',
+      '/api/auth/login',
+      {
+        identifier: 'Bcrypt.Customer@Example.com',
+        password: 'PermanentPass!2026',
+      }
+    );
+    assert.equal(relogin.status, 200);
+    assert.equal(relogin.data.user.id, permanentId);
+    assert.equal(relogin.data.user.currency_code, 'USD');
+    assert.equal(relogin.data.user.phone, '+91-9876501234');
+
+    // 2. Legacy scrypt hash still verifies and automatically upgrades to bcrypt on login
+    const legacySalt = crypto.randomBytes(16).toString('hex');
+    const legacyDerived = crypto.scryptSync('LegacyPass!99', legacySalt, 64).toString('hex');
+    const legacyHash = `${legacySalt}:${legacyDerived}`;
+    assert.equal(verifyPassword('LegacyPass!99', legacyHash), true);
+    await db.execute('UPDATE users SET password_hash = ? WHERE id = ?', [legacyHash, permanentId]);
+
+    const legacyLoginJar = new CookieJar();
+    const legacyLogin = await reqJson<{ user: { id: number } }>(
+      baseUrl,
+      legacyLoginJar,
+      'POST',
+      '/api/auth/login',
+      {
+        identifier: 'bcrypt_customer',
+        password: 'LegacyPass!99',
+      }
+    );
+    assert.equal(legacyLogin.status, 200);
+    assert.equal(legacyLogin.data.user.id, permanentId);
+
+    const upgradedRow = await db.queryOne<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = ?',
+      [permanentId]
+    );
+    assert.ok(upgradedRow?.password_hash.startsWith('$2'));
+  });
+
+  it('supports Admin User search by #ID/phone, full profile inspection, diagnostics, safe CSV/JSON export, and session revocation on suspend', async () => {
+    const custJar = new CookieJar();
+    const reg = await reqJson<{ user: { id: number; username: string } }>(
+      baseUrl,
+      custJar,
+      'POST',
+      '/api/auth/signup',
+      {
+        username: 'admin_inspect_target',
+        email: 'inspect.target@example.com',
+        phone: '+919988776655',
+        first_name: '=SUM(A1:A2)',
+        last_name: 'Tester',
+        password: 'TargetPass!123',
+      }
+    );
+    assert.equal(reg.status, 201);
+    const targetId = reg.data.user.id;
+
+    // Search by exact #ID and phone
+    const byId = await reqJson<{ users: Array<{ id: number; username: string }> }>(
+      baseUrl,
+      adminJar,
+      'GET',
+      `/api/admin/users?q=%23${targetId}`
+    );
+    assert.equal(byId.status, 200);
+    assert.equal(byId.data.users.length, 1);
+    assert.equal(byId.data.users[0].id, targetId);
+
+    const byPhone = await reqJson<{ users: Array<{ id: number }> }>(
+      baseUrl,
+      adminJar,
+      'GET',
+      '/api/admin/users?q=9988776655'
+    );
+    assert.equal(byPhone.status, 200);
+    assert.ok(byPhone.data.users.some((u) => u.id === targetId));
+
+    // Full customer details endpoint excludes password_hash & raw API keys
+    const details = await reqJson<{
+      user: { id: number; phone: string };
+      summary: { total_deposited: number; orders_count: number };
+      walletTransactions: unknown[];
+      orders: unknown[];
+      payments: unknown[];
+      apiKeys: unknown[];
+    }>(baseUrl, adminJar, 'GET', `/api/admin/users/${targetId}/details`);
+    assert.equal(details.status, 200);
+    assert.equal(details.data.user.id, targetId);
+    assert.equal(details.data.user.phone, '+919988776655');
+    assert.equal(JSON.stringify(details.data).includes('password_hash'), false);
+
+    // Account diagnostics runs cleanly
+    const diag = await reqJson<{
+      summary: { total_users: number; duplicate_email_groups: number; duplicate_username_groups: number };
+    }>(baseUrl, adminJar, 'GET', '/api/admin/users/diagnostics');
+    assert.equal(diag.status, 200);
+    assert.ok(diag.data.summary.total_users >= 3);
+    assert.equal(diag.data.summary.duplicate_email_groups, 0);
+    assert.equal(diag.data.summary.duplicate_username_groups, 0);
+
+    // Export CSV neutralizes formula injection and never leaks password hashes
+    const csvRes = await fetch(`${baseUrl}/api/admin/users/export?format=csv`, {
+      headers: { Cookie: adminJar.header() },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes('admin_inspect_target'));
+    assert.ok(csvText.includes("'=SUM(A1:A2)"));
+    assert.equal(csvText.includes('password_hash'), false);
+    assert.equal(csvText.includes('$2b$'), false);
+
+    // Export JSON excludes credentials
+    const jsonRes = await fetch(`${baseUrl}/api/admin/users/export?format=json`, {
+      headers: { Cookie: adminJar.header() },
+    });
+    assert.equal(jsonRes.status, 200);
+    const jsonText = await jsonRes.text();
+    assert.equal(jsonText.includes('password_hash'), false);
+
+    // Suspending user via admin PUT revokes active customer session immediately
+    const suspendRes = await reqJson<{ user: { status: string; phone: string; currency_code: string } }>(
+      baseUrl,
+      adminJar,
+      'PUT',
+      `/api/admin/users/${targetId}`,
+      { status: 'suspended', phone: '+919900112233', currency_code: 'USD' }
+    );
+    assert.equal(suspendRes.status, 200);
+    assert.equal(suspendRes.data.user.status, 'suspended');
+    assert.equal(suspendRes.data.user.phone, '+919900112233');
+    assert.equal(suspendRes.data.user.currency_code, 'USD');
+
+    const suspendedMe = await reqJson<{ user: unknown | null }>(
+      baseUrl,
+      custJar,
+      'GET',
+      '/api/auth/me'
+    );
+    assert.equal(suspendedMe.data.user, null);
+
+    // Reactivate user -> customer can log back in with the exact same permanent User ID
+    const reactivate = await reqJson(baseUrl, adminJar, 'PUT', `/api/admin/users/${targetId}`, {
+      status: 'active',
+    });
+    assert.equal(reactivate.status, 200);
+
+    const freshJar = new CookieJar();
+    const relogin = await reqJson<{ user: { id: number; status: string } }>(
+      baseUrl,
+      freshJar,
+      'POST',
+      '/api/auth/login',
+      {
+        identifier: 'admin_inspect_target',
+        password: 'TargetPass!123',
+      }
+    );
+    assert.equal(relogin.status, 200);
+    assert.equal(relogin.data.user.id, targetId);
+    assert.equal(relogin.data.user.status, 'active');
+  });
 });
+
+describe('Permanent File-Backed Persistence, Cold-Boot Restart & Fail-Closed Production Checks', () => {
+  it('enforces fail-closed Postgres requirement in production / Vercel unless explicitly overridden', () => {
+    assert.equal(shouldRequirePersistentPostgres({ VERCEL: '1' } as NodeJS.ProcessEnv), true);
+    assert.equal(shouldRequirePersistentPostgres({ NODE_ENV: 'production' } as NodeJS.ProcessEnv), true);
+    assert.equal(shouldRequirePersistentPostgres({ DB_STRICT_POSTGRES: 'true' } as NodeJS.ProcessEnv), true);
+    assert.equal(
+      shouldRequirePersistentPostgres({
+        NODE_ENV: 'production',
+        ALLOW_EPHEMERAL_SQLITE: 'true',
+      } as NodeJS.ProcessEnv),
+      false
+    );
+    assert.equal(
+      shouldRequirePersistentPostgres({
+        NODE_ENV: 'production',
+        VERCEL: '1',
+        ALLOW_EPHEMERAL_SQLITE: 'true',
+      } as NodeJS.ProcessEnv),
+      true
+    );
+    assert.equal(
+      shouldRequirePersistentPostgres({ NODE_ENV: 'test' } as NodeJS.ProcessEnv),
+      false
+    );
+  });
+
+  it('persists user IDs, balances, orders, deposits, ledger entries, API keys, and sessions across full database/server restarts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'starprosmm-restart-'));
+    const dbFile = path.join(dir, 'persistent.db');
+
+    let userId = 0;
+    let orderId = 0;
+    let paymentId = 0;
+    let activeApiKey = '';
+    const existingSessionJar = new CookieJar();
+
+    try {
+      // Boot #1
+      const raw1 = new DatabaseSync(dbFile);
+      raw1.exec('PRAGMA foreign_keys = ON;');
+      const db1 = createSqliteAdapter(raw1);
+      await runMigrations(db1);
+      await seedDatabase(db1);
+      const server1 = http.createServer(createApp(db1));
+      await new Promise<void>((resolve) => server1.listen(0, '127.0.0.1', () => resolve()));
+      const url1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
+
+      const signup = await reqJson<{ user: { id: number } }>(url1, existingSessionJar, 'POST', '/api/auth/signup', {
+        username: 'survivor_user',
+        email: 'survivor@starprosmm.test',
+        phone: '+919111222333',
+        password: 'SurvivorPass!2026',
+      });
+      assert.equal(signup.status, 201);
+      userId = signup.data.user.id;
+
+      // Update currency pref, generate API key, credit wallet, create manual deposit, and place an order
+      const pref = await reqJson(url1, existingSessionJar, 'PUT', '/api/panel/account/preferences', {
+        currency_code: 'USD',
+      });
+      assert.equal(pref.status, 200);
+
+      const genKey = await reqJson<{ api_key: string }>(
+        url1,
+        existingSessionJar,
+        'POST',
+        '/api/panel/api-keys/generate',
+        { label: 'Restart Key' }
+      );
+      assert.equal(genKey.status, 201);
+      activeApiKey = genKey.data.api_key;
+
+      await db1.execute('UPDATE users SET balance = 50 WHERE id = ?', [userId]);
+
+      const orderRes = await reqJson<{ orderId: number }>(url1, existingSessionJar, 'POST', '/api/panel/orders', {
+        service_id: 1,
+        link: 'https://instagram.com/restart_check',
+        quantity: 100,
+      });
+      assert.equal(orderRes.status, 201);
+      orderId = orderRes.data.orderId;
+
+      const methodRow = await db1.queryOne<{ id: number }>(
+        "SELECT id FROM payment_methods WHERE is_active = 1 AND type LIKE 'manual%' LIMIT 1"
+      );
+      assert.ok(methodRow);
+      const depRes = await reqJson<{ paymentId: number }>(
+        url1,
+        existingSessionJar,
+        'POST',
+        '/api/panel/funds/deposit',
+        {
+          method_id: methodRow.id,
+          amount: 25,
+          currency: 'USD',
+          transaction_ref: 'RESTART-DEP-25',
+        }
+      );
+      assert.equal(depRes.status, 201);
+      paymentId = depRes.data.paymentId;
+
+      const health1 = await reqJson<{ status: string; db: string; persistent: boolean }>(
+        url1,
+        null,
+        'GET',
+        '/api/health'
+      );
+      assert.equal(health1.status, 200);
+      assert.equal(health1.data.status, 'ok');
+      assert.equal(health1.data.persistent, true);
+
+      // Clean shutdown simulating server restart / container recycle
+      await new Promise<void>((resolve) => server1.close(() => resolve()));
+      await db1.close();
+
+      // Boot #2 against same database file
+      const raw2 = new DatabaseSync(dbFile);
+      raw2.exec('PRAGMA foreign_keys = ON;');
+      const db2 = createSqliteAdapter(raw2);
+      await runMigrations(db2);
+      await seedDatabase(db2);
+      const server2 = http.createServer(createApp(db2));
+      await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', () => resolve()));
+      const url2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+
+      // 1. Existing session cookie survives restart
+      const sessionAfterRestart = await reqJson<{ user: { id: number; currency_code: string; balance: number } }>(
+        url2,
+        existingSessionJar,
+        'GET',
+        '/api/auth/me'
+      );
+      assert.equal(sessionAfterRestart.status, 200);
+      assert.equal(sessionAfterRestart.data.user.id, userId);
+      assert.equal(sessionAfterRestart.data.user.currency_code, 'USD');
+      assert.ok(sessionAfterRestart.data.user.balance > 0 && sessionAfterRestart.data.user.balance < 50);
+
+      // 2. Fresh browser / cleared cache login gets the EXACT SAME permanent User ID + orders + deposits + ledger
+      const cleanJar = new CookieJar();
+      const loginAfterRestart = await reqJson<{ user: { id: number; phone: string } }>(
+        url2,
+        cleanJar,
+        'POST',
+        '/api/auth/login',
+        {
+          identifier: 'survivor@starprosmm.test',
+          password: 'SurvivorPass!2026',
+        }
+      );
+      assert.equal(loginAfterRestart.status, 200);
+      assert.equal(loginAfterRestart.data.user.id, userId);
+      assert.equal(loginAfterRestart.data.user.phone, '+919111222333');
+
+      const ordersRes = await reqJson<{ orders: Array<{ id: number }> }>(
+        url2,
+        cleanJar,
+        'GET',
+        '/api/panel/orders'
+      );
+      assert.equal(ordersRes.status, 200);
+      assert.ok(ordersRes.data.orders.some((o) => o.id === orderId));
+
+      const fundsRes = await reqJson<{
+        payments: Array<{ id: number; transaction_ref: string }>;
+        walletTransactions: Array<{ type: string; reference_id: number | null }>;
+      }>(url2, cleanJar, 'GET', '/api/panel/funds/transactions');
+      assert.equal(fundsRes.status, 200);
+      assert.ok(fundsRes.data.payments.some((p) => p.id === paymentId && p.transaction_ref === 'RESTART-DEP-25'));
+      assert.ok(fundsRes.data.walletTransactions.some((t) => t.reference_id === orderId));
+
+      // 3. Previously generated API key still authenticates /api/v2 after restart
+      const apiV2Bal = await reqJson<{ balance: string }>(url2, null, 'POST', '/api/v2', {
+        key: activeApiKey,
+        action: 'balance',
+      });
+      assert.equal(apiV2Bal.status, 200);
+      assert.ok(Number(apiV2Bal.data.balance) > 0);
+
+      await new Promise<void>((resolve) => server2.close(() => resolve()));
+      await db2.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 
 
 

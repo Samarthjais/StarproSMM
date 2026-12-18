@@ -18,6 +18,7 @@ import {
 } from '../utils/crypto.js';
 import {
   createSqliteBackup,
+  getDbPersistenceStatus,
   getPostgresDiagnostics,
   getPostgresSecretsStatus,
   testPostgresConnection,
@@ -178,6 +179,7 @@ adminRouter.get('/reports', requirePermission('reports'), async (req, res) => {
       supabase_linked_users: Number(linkedRow?.c || 0),
       secrets: getPostgresSecretsStatus(),
       pg: getPostgresDiagnostics(),
+      persistence: getDbPersistenceStatus(req.db),
     },
     dailySeries: dailySeries.map((d) => ({
       day: d.day,
@@ -208,17 +210,359 @@ adminRouter.post('/supabase/test', requirePermission('reports'), async (_req, re
 });
 
 // 2. Users Management
+function escapeCsvCell(val: unknown): string {
+  const raw = val === null || val === undefined ? '' : String(val);
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
 adminRouter.get('/users', requirePermission('users'), async (req, res) => {
-  const q = String(req.query.q || '').trim().toLowerCase();
-  let sql = 'SELECT * FROM users';
-  const params: string[] = [];
+  const q = String(req.query.q || '').trim();
+  const qLower = q.toLowerCase();
+  const statusFilter = String(req.query.status || 'all').trim().toLowerCase();
+  const roleFilter = String(req.query.role || 'all').trim().toLowerCase();
+  const rawLimit = Number(req.query.limit || 200);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 500) : 200;
+
+  const whereParts: string[] = [];
+  const params: Array<string | number> = [];
+
   if (q) {
-    sql += ' WHERE LOWER(username) LIKE ? OR LOWER(email) LIKE ?';
-    params.push(`%${q}%`, `%${q}%`);
+    const idMatch = q.match(/^#?(\d+)$/);
+    const like = `%${qLower}%`;
+    if (idMatch) {
+      const numericId = Number(idMatch[1]);
+      whereParts.push(
+        '(u.id = ? OR LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(u.phone) LIKE ? OR LOWER(u.first_name) LIKE ? OR LOWER(u.last_name) LIKE ? OR LOWER(u.referral_code) LIKE ?)'
+      );
+      params.push(numericId, like, like, like, like, like, like);
+    } else {
+      whereParts.push(
+        '(LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(u.phone) LIKE ? OR LOWER(u.first_name) LIKE ? OR LOWER(u.last_name) LIKE ? OR LOWER(u.referral_code) LIKE ?)'
+      );
+      params.push(like, like, like, like, like, like);
+    }
   }
-  sql += ' ORDER BY id DESC LIMIT 200';
-  const rows = await req.db.query<DbUserRow>(sql, params);
+
+  if (statusFilter === 'active' || statusFilter === 'suspended') {
+    whereParts.push('u.status = ?');
+    params.push(statusFilter);
+  }
+
+  if (roleFilter === 'user' || roleFilter === 'staff' || roleFilter === 'superadmin') {
+    whereParts.push('u.role = ?');
+    params.push(roleFilter);
+  }
+
+  const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+  const rows = await req.db.query<DbUserRow>(
+    `SELECT u.*,
+            COALESCE(p_agg.total_deposited, 0) AS total_deposited,
+            COALESCE(o_agg.orders_count, 0) AS orders_count,
+            COALESCE(w_agg.wallet_tx_count, 0) AS wallet_tx_count
+     FROM users u
+     LEFT JOIN (
+       SELECT user_id, SUM(amount) AS total_deposited
+       FROM payments
+       WHERE status = 'completed'
+       GROUP BY user_id
+     ) p_agg ON p_agg.user_id = u.id
+     LEFT JOIN (
+       SELECT user_id, COUNT(*) AS orders_count
+       FROM orders
+       GROUP BY user_id
+     ) o_agg ON o_agg.user_id = u.id
+     LEFT JOIN (
+       SELECT user_id, COUNT(*) AS wallet_tx_count
+       FROM wallet_transactions
+       GROUP BY user_id
+     ) w_agg ON w_agg.user_id = u.id
+     ${whereClause}
+     ORDER BY u.id DESC
+     LIMIT ?`,
+    [...params, limit]
+  );
+
   res.json({ users: rows.map((u) => toSafeUser(u)) });
+});
+
+adminRouter.get('/users/diagnostics', requirePermission('users'), async (req, res) => {
+  const countsRow = await req.db.queryOne<{
+    total_users: number | string;
+    active_users: number | string;
+    suspended_users: number | string;
+  }>(
+    `SELECT COUNT(*) AS total_users,
+            COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_users,
+            COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_users
+     FROM users`
+  );
+
+  const duplicateEmails = await req.db.query<{ email: string; count: number | string }>(
+    `SELECT LOWER(email) AS email, COUNT(*) AS count
+     FROM users
+     WHERE TRIM(COALESCE(email, '')) != ''
+     GROUP BY LOWER(email)
+     HAVING COUNT(*) > 1`
+  );
+
+  const duplicateUsernames = await req.db.query<{ username: string; count: number | string }>(
+    `SELECT LOWER(username) AS username, COUNT(*) AS count
+     FROM users
+     WHERE TRIM(COALESCE(username, '')) != ''
+     GROUP BY LOWER(username)
+     HAVING COUNT(*) > 1`
+  );
+
+  const phoneRows = await req.db.query<{ id: number; username: string; phone: string }>(
+    `SELECT id, username, phone FROM users WHERE TRIM(COALESCE(phone, '')) != ''`
+  );
+  const phoneGroups = new Map<string, Array<{ id: number; username: string; phone: string }>>();
+  for (const row of phoneRows) {
+    const normalized = String(row.phone || '').replace(/[^+\d]/g, '');
+    if (normalized.length < 6) continue;
+    const list = phoneGroups.get(normalized) || [];
+    list.push(row);
+    phoneGroups.set(normalized, list);
+  }
+  const duplicatePhones = Array.from(phoneGroups.entries())
+    .filter(([, list]) => list.length > 1)
+    .map(([normalized_phone, accounts]) => ({
+      normalized_phone,
+      count: accounts.length,
+      accounts: accounts.map((a) => ({ id: Number(a.id), username: a.username })),
+    }));
+
+  const incompleteUsers = await req.db.query<{
+    id: number;
+    username: string;
+    email: string;
+    phone: string;
+    status: string;
+    created_at: string;
+  }>(
+    `SELECT id, username, email, phone, status, created_at
+     FROM users
+     WHERE TRIM(COALESCE(email, '')) = ''
+        OR TRIM(COALESCE(password_hash, '')) = ''
+        OR TRIM(COALESCE(referral_code, '')) = ''
+     LIMIT 50`
+  );
+
+  const healthy =
+    duplicateEmails.length === 0 &&
+    duplicateUsernames.length === 0 &&
+    duplicatePhones.length === 0 &&
+    incompleteUsers.length === 0;
+
+  res.json({
+    summary: {
+      total_users: Number(countsRow?.total_users || 0),
+      active_users: Number(countsRow?.active_users || 0),
+      suspended_users: Number(countsRow?.suspended_users || 0),
+      duplicate_email_groups: duplicateEmails.length,
+      duplicate_username_groups: duplicateUsernames.length,
+      duplicate_phone_groups: duplicatePhones.length,
+      incomplete_count: incompleteUsers.length,
+      healthy,
+    },
+    duplicate_emails: duplicateEmails.map((d) => ({ email: d.email, count: Number(d.count) })),
+    duplicate_usernames: duplicateUsernames.map((d) => ({
+      username: d.username,
+      count: Number(d.count),
+    })),
+    duplicate_phones: duplicatePhones,
+    incomplete_users: incompleteUsers,
+  });
+});
+
+adminRouter.get('/users/export', requirePermission('users'), async (req, res) => {
+  const format = String(req.query.format || 'csv').trim().toLowerCase() === 'json' ? 'json' : 'csv';
+  const rows = await req.db.query<{
+    id: number;
+    username: string;
+    email: string;
+    first_name: string;
+    last_name: string;
+    phone: string;
+    role: string;
+    status: string;
+    balance: number;
+    spent: number;
+    currency_code: string;
+    referral_code: string;
+    email_verified: number;
+    last_login_at: string | null;
+    created_at: string;
+    updated_at: string | null;
+    total_deposited: number;
+    orders_count: number;
+  }>(
+    `SELECT u.id, u.username, u.email, u.first_name, u.last_name, u.phone,
+            u.role, u.status, u.balance, u.spent, u.currency_code, u.referral_code,
+            u.email_verified, u.last_login_at, u.created_at, u.updated_at,
+            COALESCE(p_agg.total_deposited, 0) AS total_deposited,
+            COALESCE(o_agg.orders_count, 0) AS orders_count
+     FROM users u
+     LEFT JOIN (
+       SELECT user_id, SUM(amount) AS total_deposited
+       FROM payments
+       WHERE status = 'completed'
+       GROUP BY user_id
+     ) p_agg ON p_agg.user_id = u.id
+     LEFT JOIN (
+       SELECT user_id, COUNT(*) AS orders_count
+       FROM orders
+       GROUP BY user_id
+     ) o_agg ON o_agg.user_id = u.id
+     ORDER BY u.id ASC`
+  );
+
+  await logActivity(
+    req.db,
+    req.user!.id,
+    'admin_users_exported',
+    `Exported ${rows.length} user records as ${format.toUpperCase()}`,
+    getClientIp(req)
+  );
+
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (format === 'json') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="starprosmm-users-export.json"');
+    res.send(JSON.stringify({ exported_at: new Date().toISOString(), count: rows.length, users: rows }, null, 2));
+    return;
+  }
+
+  const headers = [
+    'id',
+    'username',
+    'email',
+    'first_name',
+    'last_name',
+    'phone',
+    'role',
+    'status',
+    'balance',
+    'total_deposited',
+    'spent',
+    'orders_count',
+    'currency_code',
+    'referral_code',
+    'email_verified',
+    'last_login_at',
+    'created_at',
+    'updated_at',
+  ];
+  const lines = [
+    headers.join(','),
+    ...rows.map((r) =>
+      headers.map((key) => escapeCsvCell((r as Record<string, unknown>)[key])).join(',')
+    ),
+  ];
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="starprosmm-users-export.csv"');
+  res.send(lines.join('\r\n'));
+});
+
+adminRouter.get('/users/:id/details', requirePermission('users'), async (req, res) => {
+  const userId = parsePositiveIntId(req.params.id);
+  if (!userId) {
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
+  }
+
+  const row = await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [userId]);
+  if (!row) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  const paymentAgg = await req.db.queryOne<{
+    total_deposited: number | string;
+    pending_deposits: number | string;
+  }>(
+    `SELECT COALESCE(SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END), 0) AS total_deposited,
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_deposits
+     FROM payments WHERE user_id = ?`,
+    [userId]
+  );
+
+  const orderAgg = await req.db.queryOne<{ orders_count: number | string }>(
+    'SELECT COUNT(*) AS orders_count FROM orders WHERE user_id = ?',
+    [userId]
+  );
+
+  const walletAgg = await req.db.queryOne<{ wallet_tx_count: number | string }>(
+    'SELECT COUNT(*) AS wallet_tx_count FROM wallet_transactions WHERE user_id = ?',
+    [userId]
+  );
+
+  const walletTransactions = await req.db.query(
+    `SELECT id, type, amount, balance_before, balance_after, reference_type, reference_id, note, created_at
+     FROM wallet_transactions
+     WHERE user_id = ?
+     ORDER BY id DESC LIMIT 50`,
+    [userId]
+  );
+
+  const orders = await req.db.query(
+    `SELECT o.id, o.service_id, COALESCE(s.name, 'Service #' || o.service_id) AS service_name,
+            o.link, o.quantity, o.charge, o.status, o.created_at
+     FROM orders o
+     LEFT JOIN services s ON s.id = o.service_id
+     WHERE o.user_id = ?
+     ORDER BY o.id DESC LIMIT 50`,
+    [userId]
+  );
+
+  const payments = await req.db.query(
+    `SELECT p.id, p.method_id, COALESCE(pm.name, 'Direct / Admin') AS method_name,
+            p.amount, p.total_credited, COALESCE(p.original_currency, 'USD') AS currency_code, p.transaction_ref, p.status, p.proof_note, p.created_at
+     FROM payments p
+     LEFT JOIN payment_methods pm ON pm.id = p.method_id
+     WHERE p.user_id = ?
+     ORDER BY p.id DESC LIMIT 50`,
+    [userId]
+  );
+
+  const apiKeys = await req.db.query<{
+    id: number;
+    label: string;
+    key_prefix: string;
+    status: string;
+    last_used_at: string | null;
+    created_at: string;
+  }>(
+    `SELECT id, label, key_prefix, status, last_used_at, created_at
+     FROM api_keys
+     WHERE user_id = ?
+     ORDER BY id DESC LIMIT 20`,
+    [userId]
+  );
+
+  const safe = toSafeUser(row, {
+    prefix: apiKeys.find((k) => k.status === 'active')?.key_prefix,
+    status: apiKeys.some((k) => k.status === 'active') ? 'active' : undefined,
+  });
+
+  res.json({
+    user: safe,
+    summary: {
+      total_deposited: Number(paymentAgg?.total_deposited || 0),
+      pending_deposits: Number(paymentAgg?.pending_deposits || 0),
+      total_spent: Number(row.spent || 0),
+      orders_count: Number(orderAgg?.orders_count || 0),
+      wallet_tx_count: Number(walletAgg?.wallet_tx_count || 0),
+    },
+    walletTransactions,
+    orders,
+    payments,
+    apiKeys,
+  });
 });
 
 const createUserSchema = z.object({
@@ -241,6 +585,7 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
     return;
   }
   const d = parsed.data;
+  const normalizedEmail = d.email.trim().toLowerCase();
   if (d.role !== 'user' && actor.role !== 'superadmin') {
     await logGuard(
       req.db,
@@ -279,7 +624,7 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
 
   const dup = await req.db.queryOne(
     'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)',
-    [d.username, d.email]
+    [d.username, normalizedEmail]
   );
   if (dup) {
     res.status(409).json({ error: 'Username or email already exists.' });
@@ -297,15 +642,16 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
 
   const siteSettings = await getSettingsMap(req.db);
   const defaultCur = (siteSettings.default_currency || 'INR').toUpperCase();
+  const now = nowSqlStr();
 
   const ins = await req.db.execute(
     `INSERT INTO users (
       username, email, password_hash, first_name, last_name, phone, role, permissions_json,
-      status, balance, api_key, currency_code, referral_code, email_verified, supabase_uid
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?)`,
+      status, balance, api_key, currency_code, referral_code, email_verified, supabase_uid, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 1, ?, ?)`,
     [
       d.username,
-      d.email,
+      normalizedEmail,
       hashPassword(d.password),
       d.first_name,
       d.last_name,
@@ -317,11 +663,12 @@ adminRouter.post('/users', requirePermission('users'), async (req, res) => {
       defaultCur,
       referralCode,
       null,
+      now,
     ]
   );
 
   const supabaseSync = await syncSignupToSupabase(req.db, {
-    email: d.email,
+    email: normalizedEmail,
     password: d.password,
     username: d.username,
     first_name: d.first_name,
@@ -348,6 +695,8 @@ const updateUserSchema = z.object({
   first_name: z.string().trim().max(60).optional(),
   last_name: z.string().trim().max(60).optional(),
   email: z.string().trim().email().max(180).optional(),
+  phone: z.string().trim().max(30).optional(),
+  currency_code: z.string().trim().min(3).max(6).optional(),
   status: z.enum(['active', 'suspended']).optional(),
   role: z.enum(['user', 'staff', 'superadmin']).optional(),
   permissions: z.record(z.boolean()).optional(),
@@ -473,34 +822,48 @@ adminRouter.put('/users/:id', requirePermission('users'), async (req, res) => {
     }
   }
 
+  const normalizedEmail = d.email !== undefined ? d.email.trim().toLowerCase() : null;
+  const normalizedCurrency =
+    d.currency_code !== undefined ? d.currency_code.trim().toUpperCase() : null;
+
   await req.db.execute(
     `UPDATE users SET
        first_name = COALESCE(?, first_name),
        last_name = COALESCE(?, last_name),
        email = COALESCE(?, email),
+       phone = COALESCE(?, phone),
+       currency_code = COALESCE(?, currency_code),
        status = COALESCE(?, status),
        role = COALESCE(?, role),
        permissions_json = COALESCE(?, permissions_json),
-       debit_limit = COALESCE(?, debit_limit)
+       debit_limit = COALESCE(?, debit_limit),
+       updated_at = ?
      WHERE id = ?`,
     [
       d.first_name ?? null,
       d.last_name ?? null,
-      d.email ?? null,
+      normalizedEmail,
+      d.phone ?? null,
+      normalizedCurrency,
       d.status ?? null,
       d.role ?? null,
       nextPermissionsJson,
       d.debit_limit ?? null,
+      nowSqlStr(),
       targetId,
     ]
   );
+
+  if (d.status === 'suspended') {
+    await req.db.execute('DELETE FROM sessions WHERE user_id = ?', [targetId]);
+  }
 
   await logGuard(
     req.db,
     actor.id,
     'admin_user_updated',
-    'info',
-    `Updated user #${targetId} (${target.username})`,
+    d.status === 'suspended' ? 'warning' : 'info',
+    `Updated user #${targetId} (${target.username})${d.status === 'suspended' ? ' [suspended & sessions revoked]' : ''}`,
     getClientIp(req)
   );
   const updated = (await req.db.queryOne<DbUserRow>('SELECT * FROM users WHERE id = ?', [targetId]))!;

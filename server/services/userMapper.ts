@@ -23,6 +23,10 @@ export interface DbUserRow {
   last_login_at: string | null;
   last_login_ip: string | null;
   created_at: string;
+  updated_at?: string | null;
+  total_deposited?: number | string | null;
+  orders_count?: number | string | null;
+  wallet_tx_count?: number | string | null;
 }
 
 export function toSafeUser(
@@ -62,5 +66,9 @@ export function toSafeUser(
     supabase_uid: row.supabase_uid ?? null,
     last_login_at: row.last_login_at,
     created_at: row.created_at,
+    updated_at: row.updated_at ?? row.created_at,
+    ...(row.total_deposited !== undefined ? { total_deposited: Number(row.total_deposited || 0) } : {}),
+    ...(row.orders_count !== undefined ? { orders_count: Number(row.orders_count || 0) } : {}),
+    ...(row.wallet_tx_count !== undefined ? { wallet_tx_count: Number(row.wallet_tx_count || 0) } : {}),
   };
 }

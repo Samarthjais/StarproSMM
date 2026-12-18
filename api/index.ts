@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type express from 'express';
-import { getDbClient } from '../server/db/client.js';
+import { DatabaseUnavailableError, getDbClient } from '../server/db/client.js';
 import { runMigrations } from '../server/db/migrations.js';
 import { seedDatabase } from '../server/db/seed.js';
 import { createApp } from '../server/app.js';
@@ -50,11 +50,19 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   } catch (err) {
     console.error('[StarproSMM] Serverless handler error:', err);
     if (!res.headersSent) {
-      res.statusCode = 500;
+      const isDbErr = err instanceof DatabaseUnavailableError;
+      res.statusCode = isDbErr ? 503 : 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (isDbErr) {
+        res.setHeader('Retry-After', '15');
+      }
       res.end(
         JSON.stringify({
-          error: 'Server initialization failed. Check database connectivity and environment variables.',
+          error: isDbErr
+            ? err.message
+            : 'Server initialization failed. Check database connectivity and environment variables.',
+          ...(isDbErr ? { code: err.code } : {}),
         })
       );
     }

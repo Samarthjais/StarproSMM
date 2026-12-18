@@ -7,6 +7,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import type { DbClient } from './db/adapter.js';
 import { config } from './config.js';
+import { DatabaseUnavailableError, getDbPersistenceStatus } from './db/client.js';
 import { attachDbAndSession, csrfProtection } from './middleware/auth.js';
 import { authRouter } from './routes/auth.js';
 import { publicRouter } from './routes/public.js';
@@ -151,8 +152,26 @@ export function createApp(db: DbClient, options: CreateAppOptions = {}): express
     express.static(config.uploadDir)
   );
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', app: 'StarproSMM', db: db.dialect });
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await db.queryOne('SELECT 1 AS ok');
+      const persistence = getDbPersistenceStatus(db);
+      res.json({
+        status: 'ok',
+        app: 'StarproSMM',
+        db: db.dialect,
+        persistent: persistence.persistent,
+        warnings: persistence.warnings,
+      });
+    } catch (err) {
+      res.status(503).json({
+        status: 'error',
+        app: 'StarproSMM',
+        db: db.dialect,
+        persistent: false,
+        error: err instanceof Error ? err.message : 'Database connectivity check failed.',
+      });
+    }
   });
 
   app.use('/api/auth', wrapAsyncRouter(authRouter));
@@ -187,15 +206,23 @@ export function createApp(db: DbClient, options: CreateAppOptions = {}): express
 
   // Centralized error handler
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    const status = (err as { status?: number }).status || 500;
+    const status =
+      err instanceof DatabaseUnavailableError
+        ? 503
+        : (err as { status?: number }).status || 500;
     if (status >= 500) {
       console.error('[StarproSMM] Unhandled request error:', err);
     }
     const message =
-      status >= 500 && config.isProd
-        ? 'Internal server error. Please try again.'
-        : err.message || 'Internal server error.';
-    res.status(status).json({ error: message });
+      err instanceof DatabaseUnavailableError
+        ? err.message
+        : status >= 500 && config.isProd
+          ? 'Internal server error. Please try again.'
+          : err.message || 'Internal server error.';
+    res.status(status).json({
+      error: message,
+      ...(err instanceof DatabaseUnavailableError ? { code: err.code } : {}),
+    });
   });
 
   return app;

@@ -149,9 +149,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         nextCurrencies.find((c) => c.is_default === 1)?.code ||
         boot.site.default_currency ||
         'INR';
+      const userSavedCur =
+        me.user?.currency_code && nextCurrencies.some((c) => c.code === me.user!.currency_code)
+          ? me.user.currency_code
+          : '';
       setCurrencyCode((prev) => {
+        if (userSavedCur && !prev) return userSavedCur;
         if (prev && nextCurrencies.some((c) => c.code === prev)) return prev;
-        return serverDefault;
+        return userSavedCur || serverDefault;
       });
       const modMap: Record<string, boolean> = {};
       for (const m of boot.modules) {
@@ -187,15 +192,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshAll();
   }, [refreshAll]);
 
-  const setActiveCurrencyCode = useCallback((code: string) => {
-    const normalized = code.trim().toUpperCase();
-    setCurrencyCode(normalized);
-    try {
-      localStorage.setItem('starpro_currency', normalized);
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
+  const setActiveCurrencyCode = useCallback(
+    (code: string) => {
+      const normalized = code.trim().toUpperCase();
+      setCurrencyCode(normalized);
+      try {
+        localStorage.setItem('starpro_currency', normalized);
+      } catch {
+        // ignore storage errors
+      }
+      if (user) {
+        void apiFetch('/api/panel/account/preferences', {
+          method: 'PUT',
+          body: JSON.stringify({ currency_code: normalized }),
+        }).catch(() => {});
+      }
+    },
+    [user]
+  );
 
   const activeCurrency =
     currencies.find((c) => c.code === currencyCode) ||

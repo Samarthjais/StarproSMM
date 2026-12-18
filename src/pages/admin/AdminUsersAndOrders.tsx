@@ -21,6 +21,13 @@ import {
   AlertTriangle,
   Wrench,
   CheckCircle2,
+  UserCheck,
+  UserX,
+  Wallet,
+  CreditCard,
+  ShoppingBag,
+  Key,
+  ShieldCheck,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { invalidateCatalogCache } from '@/lib/catalogCache';
@@ -29,11 +36,97 @@ import { useApp } from '@/context/AppContext';
 import { toSafeExternalUrl } from '@/utils/safeUrl';
 import { ADMIN_PERMISSIONS, type SafeUser } from '@shared/types';
 
+interface UserDiagnosticsReport {
+  summary: {
+    total_users: number;
+    active_users: number;
+    suspended_users: number;
+    duplicate_email_groups: number;
+    duplicate_username_groups: number;
+    duplicate_phone_groups: number;
+    incomplete_count: number;
+    healthy: boolean;
+  };
+  duplicate_emails: Array<{ email: string; count: number }>;
+  duplicate_usernames: Array<{ username: string; count: number }>;
+  duplicate_phones: Array<{
+    normalized_phone: string;
+    count: number;
+    accounts: Array<{ id: number; username: string }>;
+  }>;
+  incomplete_users: Array<{
+    id: number;
+    username: string;
+    email: string;
+    phone: string;
+    status: string;
+    created_at: string;
+  }>;
+}
+
+interface UserDetailPayload {
+  user: SafeUser;
+  summary: {
+    total_deposited: number;
+    pending_deposits: number;
+    total_spent: number;
+    orders_count: number;
+    wallet_tx_count: number;
+  };
+  walletTransactions: Array<{
+    id: number;
+    type: string;
+    amount: number;
+    balance_before: number;
+    balance_after: number;
+    reference_type: string;
+    reference_id: number | null;
+    note: string;
+    created_at: string;
+  }>;
+  orders: Array<{
+    id: number;
+    service_id: number;
+    service_name: string;
+    link: string;
+    quantity: number;
+    charge: number;
+    status: string;
+    created_at: string;
+  }>;
+  payments: Array<{
+    id: number;
+    method_id: number | null;
+    method_name: string;
+    amount: number;
+    total_credited: number;
+    currency_code: string;
+    transaction_ref: string;
+    status: string;
+    proof_note: string;
+    created_at: string;
+  }>;
+  apiKeys: Array<{
+    id: number;
+    label: string;
+    key_prefix: string;
+    status: string;
+    last_used_at: string | null;
+    created_at: string;
+  }>;
+}
+
 export function AdminUsersTab() {
   const { user: currentUser } = useApp();
   const isSuperAdmin = currentUser?.role === 'superadmin';
   const [users, setUsers] = useState<SafeUser[]>([]);
   const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [roleFilter, setRoleFilter] = useState<'all' | 'user' | 'staff' | 'superadmin'>('all');
+  const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
+  const [runningDiagnostics, setRunningDiagnostics] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<UserDiagnosticsReport | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [newForm, setNewForm] = useState({
     username: '',
@@ -47,20 +140,29 @@ export function AdminUsersTab() {
   const [editPassword, setEditPassword] = useState('');
   const [balDelta, setBalDelta] = useState({ userId: 0, amount: '', type: 'credit', note: '' });
 
+  const [detailData, setDetailData] = useState<UserDetailPayload | null>(null);
+  const [loadingDetails, setLoadingDetails] = useState(false);
+  const [detailTab, setDetailTab] = useState<'profile' | 'wallet' | 'orders' | 'payments' | 'keys'>('profile');
+
   async function load() {
+    setLoading(true);
     try {
-      const res = await apiFetch<{ users: SafeUser[] }>(
-        `/api/admin/users?q=${encodeURIComponent(q)}`
-      );
+      const params = new URLSearchParams();
+      if (q.trim()) params.set('q', q.trim());
+      if (statusFilter !== 'all') params.set('status', statusFilter);
+      if (roleFilter !== 'all') params.set('role', roleFilter);
+      const res = await apiFetch<{ users: SafeUser[] }>(`/api/admin/users?${params.toString()}`);
       setUsers(res.users);
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load users.' });
+    } finally {
+      setLoading(false);
     }
   }
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [statusFilter, roleFilter]);
 
   async function createUser(e: React.FormEvent) {
     e.preventDefault();
@@ -75,7 +177,7 @@ export function AdminUsersTab() {
         }),
       });
       setNewForm({ username: '', email: '', phone: '', password: '', role: 'user', balance: '0' });
-      setMsg({ ok: true, text: 'User created.' });
+      setMsg({ ok: true, text: 'User created and persisted permanently.' });
       await load();
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : 'Failed to create user.' });
@@ -94,9 +196,13 @@ export function AdminUsersTab() {
           note: balDelta.note,
         }),
       });
+      const updatedId = balDelta.userId;
       setBalDelta({ userId: 0, amount: '', type: 'credit', note: '' });
-      setMsg({ ok: true, text: 'Balance adjusted.' });
+      setMsg({ ok: true, text: 'Balance adjusted and wallet ledger updated.' });
       await load();
+      if (detailData && detailData.user.id === updatedId) {
+        await openUserDetails(updatedId);
+      }
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : 'Adjustment failed.' });
     }
@@ -110,23 +216,111 @@ export function AdminUsersTab() {
       await apiFetch(`/api/admin/users/${editing.id}`, {
         method: 'PUT',
         body: JSON.stringify({
+          first_name: editing.first_name,
+          last_name: editing.last_name,
+          email: editing.email,
+          phone: editing.phone,
+          currency_code: editing.currency_code,
           role: editing.role,
           status: editing.status,
           permissions: editing.permissions,
           ...(editPassword ? { new_password: editPassword } : {}),
         }),
       });
+      const editedId = editing.id;
+      const statusMsg =
+        editing.status === 'suspended'
+          ? 'User suspended and active sessions signed out.'
+          : editPassword
+            ? 'User updated and other active sessions signed out.'
+            : 'User profile updated permanently.';
       setEditing(null);
       setEditPassword('');
-      setMsg({
-        ok: true,
-        text: editPassword
-          ? 'User updated and other active sessions signed out.'
-          : 'User updated.',
-      });
+      setMsg({ ok: true, text: statusMsg });
       await load();
+      if (detailData && detailData.user.id === editedId) {
+        await openUserDetails(editedId);
+      }
     } catch (err) {
       setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to update user.' });
+    }
+  }
+
+  async function toggleUserStatus(u: SafeUser) {
+    setMsg(null);
+    const nextStatus = u.status === 'active' ? 'suspended' : 'active';
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      setMsg({
+        ok: true,
+        text:
+          nextStatus === 'suspended'
+            ? `User #${u.id} (${u.username}) suspended and signed out.`
+            : `User #${u.id} (${u.username}) reactivated.`,
+      });
+      await load();
+      if (detailData && detailData.user.id === u.id) {
+        await openUserDetails(u.id);
+      }
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to change status.' });
+    }
+  }
+
+  async function openUserDetails(userId: number, initialTab: typeof detailTab = 'profile') {
+    setLoadingDetails(true);
+    setDetailTab(initialTab);
+    try {
+      const res = await apiFetch<UserDetailPayload>(`/api/admin/users/${userId}/details`);
+      setDetailData(res);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to load customer profile.' });
+    } finally {
+      setLoadingDetails(false);
+    }
+  }
+
+  async function runIntegrityDiagnostics() {
+    setRunningDiagnostics(true);
+    setMsg(null);
+    try {
+      const res = await apiFetch<UserDiagnosticsReport>('/api/admin/users/diagnostics');
+      setDiagnostics(res);
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to run account diagnostics.' });
+    } finally {
+      setRunningDiagnostics(false);
+    }
+  }
+
+  async function handleExportUsers(format: 'csv' | 'json') {
+    setExporting(format);
+    setMsg(null);
+    try {
+      const res = await fetch(`/api/admin/users/export?format=${format}`, {
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || 'Export failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `starprosmm-users-export.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setMsg({ ok: true, text: `Exported users as ${format.toUpperCase()} (credentials & hashes excluded).` });
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Unable to export user data.' });
+    } finally {
+      setExporting(null);
     }
   }
 
@@ -178,7 +372,7 @@ export function AdminUsersTab() {
           <div className="grid grid-cols-2 gap-2">
             <select required value={balDelta.userId} onChange={(e) => setBalDelta({ ...balDelta, userId: Number(e.target.value) })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               <option value={0}>Select user...</option>
-              {users.map((u) => <option key={u.id} value={u.id}>{u.username} (${u.balance.toFixed(2)})</option>)}
+              {users.map((u) => <option key={u.id} value={u.id}>#{u.id} {u.username} (${u.balance.toFixed(2)})</option>)}
             </select>
             <select value={balDelta.type} onChange={(e) => setBalDelta({ ...balDelta, type: e.target.value })} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white">
               <option value="credit">Credit (+)</option>
@@ -193,8 +387,58 @@ export function AdminUsersTab() {
 
       {editing && (
         <form onSubmit={saveRoleEdit} className="rounded-2xl border border-indigo-500/40 bg-white dark:bg-slate-900 p-4 space-y-3 text-xs shadow-sm dark:shadow-none">
-          <div className="font-bold text-sm text-slate-900 dark:text-white">Edit Account: {editing.username}</div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-bold text-sm text-slate-900 dark:text-white">
+              Edit Permanent Account #{editing.id}: {editing.username}
+            </div>
+            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              Joined {editing.created_at?.slice(0, 10)}
+            </span>
+          </div>
           <div className="grid sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">First Name</label>
+              <input
+                value={editing.first_name || ''}
+                onChange={(e) => setEditing({ ...editing, first_name: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Last Name</label>
+              <input
+                value={editing.last_name || ''}
+                onChange={(e) => setEditing({ ...editing, last_name: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Email Address</label>
+              <input
+                type="email"
+                required
+                value={editing.email}
+                onChange={(e) => setEditing({ ...editing, email: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Phone / WhatsApp</label>
+              <input
+                value={editing.phone || ''}
+                onChange={(e) => setEditing({ ...editing, phone: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-600 dark:text-slate-400 mb-1">Preferred Currency</label>
+              <input
+                maxLength={6}
+                value={editing.currency_code || 'INR'}
+                onChange={(e) => setEditing({ ...editing, currency_code: e.target.value.toUpperCase() })}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-slate-900 dark:text-white font-mono uppercase"
+              />
+            </div>
             <div>
               <label className="block text-slate-600 dark:text-slate-400 mb-1">Role</label>
               <select
@@ -217,7 +461,7 @@ export function AdminUsersTab() {
                 <option value="suspended">suspended</option>
               </select>
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label className="block text-slate-600 dark:text-slate-400 mb-1">Reset Password (optional)</label>
               <input
                 type="password"
@@ -249,7 +493,7 @@ export function AdminUsersTab() {
             </div>
           )}
           <div className="flex gap-2">
-            <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save</button>
+            <button type="submit" className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white">Save Changes</button>
             <button
               type="button"
               onClick={() => {
@@ -264,31 +508,172 @@ export function AdminUsersTab() {
         </form>
       )}
 
-      <div className="flex gap-2">
-        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search username/email..." className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-900 dark:text-white" />
-        <button type="button" onClick={() => void load()} className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">Filter</button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void load();
+                }
+              }}
+              placeholder="Search #ID, username, email, phone, name..."
+              className="w-64 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-white"
+            />
+          </div>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'suspended')}
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
+          >
+            <option value="all">All Statuses</option>
+            <option value="active">Active</option>
+            <option value="suspended">Suspended</option>
+          </select>
+          <select
+            value={roleFilter}
+            onChange={(e) => setRoleFilter(e.target.value as 'all' | 'user' | 'staff' | 'superadmin')}
+            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
+          >
+            <option value="all">All Roles</option>
+            <option value="user">Customers</option>
+            <option value="staff">Staff</option>
+            <option value="superadmin">Super Admin</option>
+          </select>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Search</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={runningDiagnostics}
+            onClick={() => void runIntegrityDiagnostics()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>{runningDiagnostics ? 'Checking...' : 'Integrity Check'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={exporting !== null}
+            onClick={() => void handleExportUsers('csv')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{exporting === 'csv' ? 'Exporting...' : 'Export CSV'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={exporting !== null}
+            onClick={() => void handleExportUsers('json')}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>{exporting === 'json' ? 'Exporting...' : 'Export JSON'}</span>
+          </button>
+        </div>
       </div>
+
+      {diagnostics && (
+        <div
+          className={`rounded-2xl border p-4 text-xs space-y-2 ${
+            diagnostics.summary.healthy
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+              : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold flex items-center gap-1.5">
+              {diagnostics.summary.healthy ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 text-amber-500" />
+              )}
+              <span>
+                Account Integrity Audit: {diagnostics.summary.total_users} total ({diagnostics.summary.active_users} active, {diagnostics.summary.suspended_users} suspended)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDiagnostics(null)}
+              className="text-slate-500 hover:text-slate-800 dark:hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          {diagnostics.summary.healthy ? (
+            <div>No duplicate emails, duplicate usernames, duplicate phone numbers, or incomplete user records found.</div>
+          ) : (
+            <div className="space-y-1">
+              {diagnostics.duplicate_emails.length > 0 && (
+                <div>Duplicate emails: {diagnostics.duplicate_emails.map((d) => `${d.email} (${d.count})`).join(', ')}</div>
+              )}
+              {diagnostics.duplicate_usernames.length > 0 && (
+                <div>Duplicate usernames: {diagnostics.duplicate_usernames.map((d) => `${d.username} (${d.count})`).join(', ')}</div>
+              )}
+              {diagnostics.duplicate_phones.length > 0 && (
+                <div>
+                  Duplicate phone numbers:{' '}
+                  {diagnostics.duplicate_phones
+                    .map((d) => `${d.normalized_phone} [${d.accounts.map((a) => `#${a.id} ${a.username}`).join(', ')}]`)
+                    .join(' | ')}
+                </div>
+              )}
+              {diagnostics.incomplete_users.length > 0 && (
+                <div>
+                  Incomplete accounts: {diagnostics.incomplete_users.map((u) => `#${u.id} ${u.username}`).join(', ')}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-x-auto shadow-sm dark:shadow-none">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
             <tr>
-              <th className="p-3">ID</th>
-              <th className="p-3">User Details</th>
-              <th className="p-3">Role</th>
-              <th className="p-3">Balance</th>
-              <th className="p-3">Spent</th>
+              <th className="p-3">User ID</th>
+              <th className="p-3">Customer Details</th>
+              <th className="p-3">Registered / Last Login</th>
+              <th className="p-3">Wallet & Financials</th>
+              <th className="p-3">Orders</th>
               <th className="p-3">Status</th>
               <th className="p-3">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+            {users.length === 0 && (
+              <tr>
+                <td colSpan={7} className="p-6 text-center text-slate-500 dark:text-slate-400">
+                  No matching user accounts found.
+                </td>
+              </tr>
+            )}
             {users.map((u) => (
               <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                <td className="p-3 font-mono text-slate-600 dark:text-slate-300">#{u.id}</td>
+                <td className="p-3 font-mono font-semibold text-slate-700 dark:text-slate-200">
+                  <div>#{u.id}</div>
+                  <div className="text-[10px] uppercase text-slate-400 mt-0.5">{u.role}</div>
+                </td>
                 <td className="p-3">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-slate-900 dark:text-white">{u.username}</span>
+                    <span className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                      {u.currency_code || 'INR'}
+                    </span>
                     {u.supabase_uid && (
                       <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                         Supabase
@@ -298,35 +683,351 @@ export function AdminUsersTab() {
                   <div className="text-slate-600 dark:text-slate-400">{u.email}</div>
                   {(u.first_name || u.last_name || u.phone) && (
                     <div className="text-[11px] text-slate-500">
-                      {[ `${u.first_name || ''} ${u.last_name || ''}`.trim(), u.phone ].filter(Boolean).join(' • ')}
+                      {[`${u.first_name || ''} ${u.last_name || ''}`.trim(), u.phone].filter(Boolean).join(' • ')}
                     </div>
                   )}
                 </td>
-                <td className="p-3 uppercase font-mono text-slate-700 dark:text-slate-300">{u.role}</td>
-                <td className="p-3 text-emerald-600 dark:text-emerald-300 font-semibold tabular-nums">${u.balance.toFixed(2)}</td>
-                <td className="p-3 text-slate-700 dark:text-slate-300 tabular-nums">${u.spent.toFixed(2)}</td>
+                <td className="p-3 tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
+                  <div>Joined: {u.created_at?.slice(0, 10) || '—'}</div>
+                  <div>Login: {u.last_login_at ? u.last_login_at.slice(0, 16).replace('T', ' ') : 'Never'}</div>
+                </td>
+                <td className="p-3 tabular-nums">
+                  <div className="text-emerald-600 dark:text-emerald-300 font-semibold">
+                    Bal: ${u.balance.toFixed(2)}
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Dep: ${(u.total_deposited ?? 0).toFixed(2)} · Spent: ${u.spent.toFixed(2)}
+                  </div>
+                </td>
+                <td className="p-3 tabular-nums font-medium text-slate-700 dark:text-slate-300">
+                  {u.orders_count ?? 0}
+                </td>
                 <td className="p-3"><StatusBadge status={u.status} /></td>
                 <td className="p-3">
-                  {isSuperAdmin || u.role === 'user' ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        setEditing(u);
-                        setEditPassword('');
-                      }}
-                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      onClick={() => void openUserDetails(u.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20"
                     >
-                      Manage
+                      <Eye className="h-3 w-3" />
+                      <span>Profile</span>
                     </button>
-                  ) : (
-                    <span className="text-[11px] text-slate-500">Superadmin only</span>
-                  )}
+                    {isSuperAdmin || u.role === 'user' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditing(u);
+                            setEditPassword('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                        {u.role !== 'superadmin' && (
+                          <button
+                            type="button"
+                            onClick={() => void toggleUserStatus(u)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
+                              u.status === 'active'
+                                ? 'border-amber-500/30 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10'
+                                : 'border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10'
+                            }`}
+                          >
+                            {u.status === 'active' ? (
+                              <>
+                                <UserX className="h-3 w-3" />
+                                <span>Suspend</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserCheck className="h-3 w-3" />
+                                <span>Activate</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">Superadmin only</span>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      {(detailData || loadingDetails) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-4xl max-h-[90vh] overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 shadow-2xl flex flex-col">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  {detailData
+                    ? `Customer #${detailData.user.id} — ${detailData.user.username}`
+                    : 'Loading Customer Profile...'}
+                </h3>
+                {detailData && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {detailData.user.email} • Joined {detailData.user.created_at?.slice(0, 10)} • Status: {detailData.user.status}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailData(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-900 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {loadingDetails && !detailData ? (
+              <div className="p-8 text-center text-xs text-slate-500">Loading customer records...</div>
+            ) : detailData ? (
+              <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                    <div className="text-slate-500">Wallet Balance</div>
+                    <div className="text-base font-bold text-emerald-600 dark:text-emerald-300 tabular-nums mt-0.5">
+                      ${detailData.user.balance.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                    <div className="text-slate-500">Total Deposited</div>
+                    <div className="text-base font-bold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                      ${detailData.summary.total_deposited.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                    <div className="text-slate-500">Total Spent</div>
+                    <div className="text-base font-bold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                      ${detailData.summary.total_spent.toFixed(2)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3">
+                    <div className="text-slate-500">Total Orders</div>
+                    <div className="text-base font-bold text-indigo-600 dark:text-cyan-300 tabular-nums mt-0.5">
+                      {detailData.summary.orders_count}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+                  {[
+                    { id: 'profile', label: 'Account Details', icon: ShieldCheck },
+                    { id: 'wallet', label: `Wallet Ledger (${detailData.walletTransactions.length})`, icon: Wallet },
+                    { id: 'orders', label: `Orders (${detailData.orders.length})`, icon: ShoppingBag },
+                    { id: 'payments', label: `Deposits (${detailData.payments.length})`, icon: CreditCard },
+                    { id: 'keys', label: `API Keys (${detailData.apiKeys.length})`, icon: Key },
+                  ].map((t) => {
+                    const Icon = t.icon;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setDetailTab(t.id as typeof detailTab)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium ${
+                          detailTab === t.id
+                            ? 'brand-btn text-white'
+                            : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{t.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {detailTab === 'profile' && (
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
+                      <div className="font-semibold text-slate-900 dark:text-white">Identity & Contact</div>
+                      <div>Permanent User ID: <span className="font-mono font-semibold">#{detailData.user.id}</span></div>
+                      <div>Username: <span className="font-semibold">{detailData.user.username}</span></div>
+                      <div>Email: {detailData.user.email}</div>
+                      <div>Name: {`${detailData.user.first_name || ''} ${detailData.user.last_name || ''}`.trim() || '—'}</div>
+                      <div>Phone: {detailData.user.phone || '—'}</div>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
+                      <div className="font-semibold text-slate-900 dark:text-white">Preferences & Security</div>
+                      <div>Preferred Currency: <span className="font-mono">{detailData.user.currency_code}</span></div>
+                      <div>Referral Code: <span className="font-mono">{detailData.user.referral_code}</span></div>
+                      <div>Role: <span className="uppercase font-mono">{detailData.user.role}</span></div>
+                      <div>Last Login: {detailData.user.last_login_at || 'Never'}</div>
+                      <div>Last Updated: {detailData.user.updated_at || detailData.user.created_at}</div>
+                    </div>
+                    <div className="sm:col-span-2 flex flex-wrap gap-2 pt-1">
+                      {(isSuperAdmin || detailData.user.role === 'user') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditing(detailData.user);
+                            setEditPassword('');
+                            setDetailData(null);
+                          }}
+                          className="rounded-xl brand-btn px-4 py-1.5 font-semibold text-white"
+                        >
+                          Edit Profile / Reset Password
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBalDelta({ userId: detailData.user.id, amount: '', type: 'credit', note: '' });
+                          setDetailData(null);
+                        }}
+                        className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-1.5 font-semibold text-emerald-700 dark:text-emerald-300"
+                      >
+                        Adjust Wallet Balance
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {detailTab === 'wallet' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="p-2.5">ID</th>
+                          <th className="p-2.5">Type</th>
+                          <th className="p-2.5">Amount</th>
+                          <th className="p-2.5">Before → After</th>
+                          <th className="p-2.5">Note</th>
+                          <th className="p-2.5">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {detailData.walletTransactions.length === 0 ? (
+                          <tr><td colSpan={6} className="p-4 text-center text-slate-500">No wallet ledger transactions yet.</td></tr>
+                        ) : (
+                          detailData.walletTransactions.map((tx) => (
+                            <tr key={tx.id}>
+                              <td className="p-2.5 font-mono">#{tx.id}</td>
+                              <td className="p-2.5 uppercase font-mono">{tx.type}</td>
+                              <td className={`p-2.5 font-semibold tabular-nums ${Number(tx.amount) >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                {Number(tx.amount) >= 0 ? '+' : ''}${Number(tx.amount).toFixed(4)}
+                              </td>
+                              <td className="p-2.5 tabular-nums">${Number(tx.balance_before).toFixed(2)} → ${Number(tx.balance_after).toFixed(2)}</td>
+                              <td className="p-2.5">{tx.note}</td>
+                              <td className="p-2.5 tabular-nums text-slate-500">{tx.created_at?.slice(0, 16)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {detailTab === 'orders' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="p-2.5">Order ID</th>
+                          <th className="p-2.5">Service</th>
+                          <th className="p-2.5">Qty</th>
+                          <th className="p-2.5">Charge</th>
+                          <th className="p-2.5">Status</th>
+                          <th className="p-2.5">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {detailData.orders.length === 0 ? (
+                          <tr><td colSpan={6} className="p-4 text-center text-slate-500">No orders placed by this customer yet.</td></tr>
+                        ) : (
+                          detailData.orders.map((ord) => (
+                            <tr key={ord.id}>
+                              <td className="p-2.5 font-mono">#{ord.id}</td>
+                              <td className="p-2.5 max-w-xs truncate">{ord.service_name}</td>
+                              <td className="p-2.5 tabular-nums">{ord.quantity}</td>
+                              <td className="p-2.5 tabular-nums font-semibold">${Number(ord.charge).toFixed(4)}</td>
+                              <td className="p-2.5"><StatusBadge status={ord.status} /></td>
+                              <td className="p-2.5 tabular-nums text-slate-500">{ord.created_at?.slice(0, 16)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {detailTab === 'payments' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="p-2.5">ID</th>
+                          <th className="p-2.5">Method</th>
+                          <th className="p-2.5">Amount</th>
+                          <th className="p-2.5">Reference</th>
+                          <th className="p-2.5">Status</th>
+                          <th className="p-2.5">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {detailData.payments.length === 0 ? (
+                          <tr><td colSpan={6} className="p-4 text-center text-slate-500">No deposit records yet.</td></tr>
+                        ) : (
+                          detailData.payments.map((pay) => (
+                            <tr key={pay.id}>
+                              <td className="p-2.5 font-mono">#{pay.id}</td>
+                              <td className="p-2.5">{pay.method_name}</td>
+                              <td className="p-2.5 tabular-nums font-semibold">${Number(pay.amount).toFixed(2)} ({pay.currency_code || 'USD'})</td>
+                              <td className="p-2.5 font-mono">{pay.transaction_ref || '—'}</td>
+                              <td className="p-2.5"><StatusBadge status={pay.status} /></td>
+                              <td className="p-2.5 tabular-nums text-slate-500">{pay.created_at?.slice(0, 16)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {detailTab === 'keys' && (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                        <tr>
+                          <th className="p-2.5">Key ID</th>
+                          <th className="p-2.5">Label</th>
+                          <th className="p-2.5">Prefix</th>
+                          <th className="p-2.5">Status</th>
+                          <th className="p-2.5">Last Used</th>
+                          <th className="p-2.5">Created</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {detailData.apiKeys.length === 0 ? (
+                          <tr><td colSpan={6} className="p-4 text-center text-slate-500">No API keys created.</td></tr>
+                        ) : (
+                          detailData.apiKeys.map((k) => (
+                            <tr key={k.id}>
+                              <td className="p-2.5 font-mono">#{k.id}</td>
+                              <td className="p-2.5">{k.label}</td>
+                              <td className="p-2.5 font-mono">{k.key_prefix}***</td>
+                              <td className="p-2.5"><StatusBadge status={k.status} /></td>
+                              <td className="p-2.5 tabular-nums text-slate-500">{k.last_used_at || 'Never'}</td>
+                              <td className="p-2.5 tabular-nums text-slate-500">{k.created_at?.slice(0, 16)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

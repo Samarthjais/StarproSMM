@@ -1,13 +1,28 @@
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import { config } from '../config.js';
 
+const BCRYPT_ROUNDS = 12;
+
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  return bcrypt.hashSync(password, BCRYPT_ROUNDS);
+}
+
+export function needsPasswordRehash(storedHash: string): boolean {
+  if (!storedHash) return false;
+  return !storedHash.startsWith('$2a$') && !storedHash.startsWith('$2b$') && !storedHash.startsWith('$2y$');
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash) return false;
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+    try {
+      return bcrypt.compareSync(password, storedHash);
+    } catch {
+      return false;
+    }
+  }
+  // Legacy scrypt format: `${saltHex}:${derivedHex}` (preserved so existing user passwords never break)
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;

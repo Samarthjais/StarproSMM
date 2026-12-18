@@ -984,6 +984,38 @@ const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 9,
+    name: 'permanent_user_persistence_hardening',
+    up: async (db) => {
+      if (db.dialect === 'postgres') {
+        await db.execRaw(`
+          ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TEXT;
+          UPDATE users SET updated_at = created_at WHERE COALESCE(updated_at, '') = '';
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username));
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email));
+          CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone != '';
+          CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at);
+          CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+        `);
+      } else {
+        const userCols = new Set(
+          (await db.query<{ name: string }>('PRAGMA table_info(users)')).map((c) => c.name)
+        );
+        if (!userCols.has('updated_at')) {
+          await db.execRaw('ALTER TABLE users ADD COLUMN updated_at TEXT;');
+        }
+        await db.execute("UPDATE users SET updated_at = created_at WHERE COALESCE(updated_at, '') = ''");
+        await db.execRaw(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(LOWER(username));
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email));
+          CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone != '';
+          CREATE INDEX IF NOT EXISTS idx_users_created_at ON users(created_at);
+          CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+        `);
+      }
+    },
+  },
 ];
 
 export async function runMigrations(db: DbClient): Promise<void> {

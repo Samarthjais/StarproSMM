@@ -335,9 +335,36 @@ export async function testPostgresConnection(): Promise<{
   }
 }
 
+export class DatabaseUnavailableError extends Error {
+  status = 503;
+  code = 'DB_UNAVAILABLE';
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseUnavailableError';
+  }
+}
+
+export function shouldRequirePersistentPostgres(env: NodeJS.ProcessEnv = process.env): boolean {
+  const isTest =
+    env.NODE_ENV === 'test' ||
+    (env === process.env &&
+      (Boolean(env.NODE_TEST_CONTEXT) ||
+        process.argv.some((arg) => arg === '--test' || arg.endsWith('.test.ts'))));
+  if (isTest) return false;
+  if (env.DB_STRICT_POSTGRES === 'true') return true;
+  if (Boolean(env.VERCEL)) return true;
+  if (env.ALLOW_EPHEMERAL_SQLITE === 'true') return false;
+  if (env.NODE_ENV === 'production') {
+    const hasExplicitDiskDb = Boolean(env.DB_PATH?.trim()) && !config.isEphemeralSqlitePath;
+    return !hasExplicitDiskDb;
+  }
+  return false;
+}
+
 export async function getDbClient(customSqlitePath?: string): Promise<DbClient> {
   if (!customSqlitePath) {
     const resolved = resolvePostgresConfig();
+    const failClosed = shouldRequirePersistentPostgres();
     if (resolved.configured && resolved.poolConfig && resolved.cacheKey) {
       if (cachedClient && cachedKey === resolved.cacheKey) {
         return cachedClient;
@@ -360,7 +387,7 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
           port: resolved.port,
           database: resolved.database,
           user: resolved.user,
-          strictMode: resolved.strictMode,
+          strictMode: resolved.strictMode || failClosed,
           lastError: null,
           lastCheckedAt: checkedAt,
           latencyMs: Date.now() - started,
@@ -379,18 +406,18 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
           port: resolved.port,
           database: resolved.database,
           user: resolved.user,
-          strictMode: resolved.strictMode,
+          strictMode: resolved.strictMode || failClosed,
           lastError: errMsg,
           lastCheckedAt: checkedAt,
           latencyMs: null,
         };
-        if (resolved.strictMode) {
-          throw new Error(
-            `PostgreSQL (${resolved.host || 'configured host'}) connection failed in DB_STRICT_POSTGRES mode: ${errMsg}`
+        if (resolved.strictMode || failClosed || config.isProd) {
+          throw new DatabaseUnavailableError(
+            `Production PostgreSQL (${resolved.host || 'configured host'}) connection failed: ${errMsg}. Refusing to fall back to temporary local storage.`
           );
         }
         console.warn(
-          `[StarproSMM] PostgreSQL (${resolved.host || 'configured host'}) unavailable (${errMsg}), falling back to local SQLite.`
+          `[StarproSMM] PostgreSQL (${resolved.host || 'configured host'}) unavailable (${errMsg}), falling back to local SQLite (${config.dbPath}).`
         );
       }
     } else {
@@ -402,14 +429,14 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
         port: resolved.port,
         database: resolved.database,
         user: resolved.user,
-        strictMode: resolved.strictMode,
+        strictMode: resolved.strictMode || failClosed,
         lastError: resolved.missingReason,
         lastCheckedAt: new Date().toISOString(),
         latencyMs: null,
       };
-      if (resolved.strictMode) {
-        throw new Error(
-          `DB_STRICT_POSTGRES=true requires PostgreSQL credentials: ${resolved.missingReason || 'set PGPASSWORD or DATABASE_URL'}`
+      if (resolved.strictMode || failClosed) {
+        throw new DatabaseUnavailableError(
+          `Persistent PostgreSQL database is required in ${config.isVercel ? 'Vercel serverless' : 'production'} mode: ${resolved.missingReason || 'set DATABASE_URL or PGPASSWORD'}. Refusing to boot on ephemeral storage.`
         );
       }
     }
@@ -422,7 +449,12 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
   if (targetPath !== ':memory:') {
     try {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    } catch {
+    } catch (mkdirErr) {
+      if (config.isProd || config.isVercel) {
+        throw new DatabaseUnavailableError(
+          `Persistent database directory is not writable (${mkdirErr instanceof Error ? mkdirErr.message : 'mkdir failed'}). Configure DATABASE_URL or PGPASSWORD.`
+        );
+      }
       targetPath = path.join(os.tmpdir(), 'starprosmm.db');
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }
@@ -431,7 +463,7 @@ export async function getDbClient(customSqlitePath?: string): Promise<DbClient> 
   try {
     ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
   } catch {
-    throw new Error(
+    throw new DatabaseUnavailableError(
       'Unable to connect to PostgreSQL and built-in node:sqlite requires Node.js 22+. Set PGPASSWORD / DATABASE_URL or upgrade Node to v22+.'
     );
   }
@@ -509,11 +541,47 @@ export function getPostgresSecretsStatus(env: NodeJS.ProcessEnv = process.env) {
     has_publishable_key: Boolean(config.supabasePublishableKey),
     has_secret_key: Boolean(config.supabaseSecretKey || config.supabaseServiceRoleKey),
     strict_postgres: env.DB_STRICT_POSTGRES === 'true',
+    has_session_secret: Boolean(env.SESSION_SECRET?.trim() && env.SESSION_SECRET.trim().length >= 32),
+    has_encryption_key: Boolean(env.ENCRYPTION_KEY?.trim() && env.ENCRYPTION_KEY.trim().length >= 32),
+  };
+}
+
+export function getDbPersistenceStatus(activeDb?: DbClient) {
+  const dialect = activeDb?.dialect || (pgDiagnostics.connected ? 'postgres' : 'sqlite');
+  const ephemeral = dialect === 'sqlite' && config.isEphemeralSqlitePath;
+  const persistent = dialect === 'postgres' || !ephemeral;
+  const warnings: string[] = [];
+
+  if (ephemeral) {
+    warnings.push(
+      'Database is currently pointing to an ephemeral filesystem path. Configure DATABASE_URL or PGPASSWORD for permanent storage.'
+    );
+  }
+  if (config.isProd && !config.sessionSecretConfigured) {
+    warnings.push(
+      'SESSION_SECRET is missing or shorter than 32 characters; user login sessions will not survive restarts across instances.'
+    );
+  }
+  if (config.isProd && !config.encryptionKeyConfigured) {
+    warnings.push(
+      'ENCRYPTION_KEY is missing or shorter than 32 characters; encrypted provider/gateway secrets may fail to decrypt after restarts.'
+    );
+  }
+
+  return {
+    dialect,
+    persistent,
+    ephemeral,
+    storage_location:
+      dialect === 'postgres'
+        ? `${pgDiagnostics.host || 'postgres'}/${pgDiagnostics.database || 'postgres'}`
+        : config.dbPath,
+    warnings,
   };
 }
 
 export async function verifyDatabaseSchema(activeDb: DbClient): Promise<DatabaseSchemaVerification> {
-  const expectedMigrationVersion = 8;
+  const expectedMigrationVersion = 9;
   const resolved = resolvePostgresConfig();
 
   // If PostgreSQL is configured, always inspect PostgreSQL directly so admin can verify cloud schema

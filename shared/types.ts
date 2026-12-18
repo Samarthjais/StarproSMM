@@ -106,6 +106,10 @@ export interface SafeUser {
   supabase_uid?: string | null;
   last_login_at: string | null;
   created_at: string;
+  updated_at?: string | null;
+  total_deposited?: number;
+  orders_count?: number;
+  wallet_tx_count?: number;
 }
 
 export interface AdminInstallStatus {

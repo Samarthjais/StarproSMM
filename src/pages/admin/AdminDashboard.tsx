@@ -147,6 +147,8 @@ export function AdminDashboard() {
       has_publishable_key: boolean;
       has_secret_key: boolean;
       strict_postgres: boolean;
+      has_session_secret?: boolean;
+      has_encryption_key?: boolean;
     };
     pg?: {
       configured: boolean;
@@ -160,6 +162,13 @@ export function AdminDashboard() {
       lastError: string | null;
       lastCheckedAt: string | null;
       latencyMs: number | null;
+    };
+    persistence?: {
+      dialect: 'postgres' | 'sqlite';
+      persistent: boolean;
+      ephemeral: boolean;
+      storage_location: string;
+      warnings: string[];
     };
   } | null>(null);
   const [testingPg, setTestingPg] = useState(false);
@@ -709,6 +718,34 @@ export function AdminDashboard() {
                             </span>
                           </span>
                         </span>
+
+                        <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                          {dbInfo.secrets.has_session_secret ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300 shrink-0" />
+                          )}
+                          <span>
+                            Session Secret:{' '}
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {dbInfo.secrets.has_session_secret ? 'Configured (32+ chars)' : 'Unset (Required in Prod)'}
+                            </span>
+                          </span>
+                        </span>
+
+                        <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+                          {dbInfo.secrets.has_encryption_key ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300 shrink-0" />
+                          )}
+                          <span>
+                            Encryption Key:{' '}
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {dbInfo.secrets.has_encryption_key ? 'Configured (32+ chars)' : 'Unset (Required in Prod)'}
+                            </span>
+                          </span>
+                        </span>
                       </div>
 
                       <button
@@ -821,6 +858,20 @@ export function AdminDashboard() {
                           </span>
                         </span>
                       )}
+                    </div>
+                  )}
+
+                  {dbInfo.persistence && dbInfo.persistence.warnings.length > 0 && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 space-y-1 text-amber-900 dark:text-amber-200">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                        <span>Production Persistence Warning ({dbInfo.persistence.storage_location})</span>
+                      </div>
+                      <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                        {dbInfo.persistence.warnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
 
